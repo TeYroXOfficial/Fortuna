@@ -1,0 +1,18 @@
+target/
+*.exe
+*.dll
+*.pdb
+*.dmp
+*.log
+*.zip
+*.key
+*.der
+*.pem
+# Never in this repository: game files, saves and compiled shader caches.
+*.xvc
+*.xvd
+*.rpf
+/cache/
+/data/
+/saves/
+/logs/

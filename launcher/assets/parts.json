@@ -1,0 +1,122 @@
+[
+ {
+  "path": "D3D12/D3D12Core.dll",
+  "size": 4874024,
+  "sha256": "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0",
+  "url": "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg",
+  "at": 787425,
+  "packed": 2044924
+ },
+ {
+  "path": "SDL3.dll",
+  "size": 2848768,
+  "sha256": "66844f10251cc1c10619ed5d8e4e3224f564900ee6d69ba87d63de782addae40",
+  "url": "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip",
+  "at": 38,
+  "packed": 1164451
+ },
+ {
+  "path": "fsr/amd_fidelityfx_upscaler_dx12.dll",
+  "size": 57664272,
+  "sha256": "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace",
+  "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll",
+  "at": 0,
+  "packed": 0
+ },
+ {
+  "path": "fsr/amd_fidelityfx_framegeneration_dx12.dll",
+  "size": 29679376,
+  "sha256": "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
+  "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll",
+  "at": 0,
+  "packed": 0
+ },
+ {
+  "path": "fsr/amd_fidelityfx_loader_dx12.dll",
+  "size": 39184,
+  "sha256": "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb",
+  "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll",
+  "at": 0,
+  "packed": 0
+ },
+ {
+  "path": "dlss/nvngx_dlss.dll",
+  "size": 58956912,
+  "sha256": "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e",
+  "url": "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll",
+  "at": 0,
+  "packed": 0
+ },
+ {
+  "path": "streamline/nvngx_dlssg.dll",
+  "size": 7506544,
+  "sha256": "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
+  "url": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+  "at": 54977042,
+  "packed": 3740014
+ },
+ {
+  "path": "streamline/sl.common.dll",
+  "size": 843904,
+  "sha256": "38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75",
+  "url": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+  "at": 58724780,
+  "packed": 390611
+ },
+ {
+  "path": "streamline/sl.dlss_g.dll",
+  "size": 637056,
+  "sha256": "3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f",
+  "url": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+  "at": 400304,
+  "packed": 291415
+ },
+ {
+  "path": "streamline/sl.interposer.dll",
+  "size": 652928,
+  "sha256": "b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf",
+  "url": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+  "at": 60146399,
+  "packed": 284521
+ },
+ {
+  "path": "streamline/sl.pcl.dll",
+  "size": 360064,
+  "sha256": "5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770",
+  "url": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+  "at": 61120315,
+  "packed": 167273
+ },
+ {
+  "path": "streamline/sl.reflex.dll",
+  "size": 388736,
+  "sha256": "443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122",
+  "url": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+  "at": 61287639,
+  "packed": 180986
+ },
+ {
+  "path": "xess/libxess.dll",
+  "size": 77795704,
+  "sha256": "251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7",
+  "url": "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess.dll",
+  "at": 0,
+  "packed": 0
+ },
+ {
+  "path": "xess/libxess_fg.dll",
+  "size": 22957432,
+  "sha256": "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27",
+  "url": "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess_fg.dll",
+  "at": 0,
+  "packed": 0
+ },
+ {
+  "path": "xess/libxell.dll",
+  "size": 415368,
+  "sha256": "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7",
+  "url": "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxell.dll",
+  "at": 0,
+  "packed": 0
+ }
+]

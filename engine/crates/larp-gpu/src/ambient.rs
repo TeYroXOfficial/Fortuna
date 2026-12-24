@@ -48,6 +48,13 @@
 //! colour alike. It follows only direct, nonempty diffuse resolves, requires
 //! the existing stand-in to be enabled, and does not read depth or UI pixels.
 //!
+//! `LARP_AMBIENT_HUE=0`: without rays, the lights compared channel by channel as before
+//! ([`keeps_hue`]).
+//!
+//! `LARP_AMBIENT_SKY=0|1`: without rays, less of the open sky in reflections ([`sky`]).
+//! `LARP_AMBIENT_BALANCE=0`: the title's own white balance without rays ([`crate::balance`]).
+//! `LARP_AMBIENT_LEFT=1`: more of the title's leftover light ([`less_left`]).
+//!
 //! `LARP_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `LARP_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
@@ -92,6 +99,8 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Measures the light's colour for the white balance ([`crate::balance`]; diagnostics).
+    Balance,
 }
 
 pub(crate) fn output_view_valid(role: Role, dimension: u32, format: u32, width: u64, height: u32, slices: u16, samples: u32, view: Option<[u32; 10]>) -> bool {
@@ -106,6 +115,7 @@ pub(crate) fn output_view_valid(role: Role, dimension: u32, format: u32, width: 
         Role::Resolve => format == 42,
         Role::Radiance => format == 26,
         Role::Miss | Role::Air | Role::Alpha => matches!(format, 2 | 10 | 26),
+        Role::Balance => matches!(format, 2 | 10),
     };
     if !compatible {
         return false;
@@ -159,6 +169,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Alpha)
     } else if is_miss(container) {
         Some(Role::Miss)
+    } else if has(crate::balance::NAME) {
+        Some(Role::Balance)
     } else {
         None
     }
@@ -231,6 +243,9 @@ fn set() -> Set {
 /// no stand-in set the builder is not asked (asking it can make its
 /// pipelines).
 pub(crate) fn on(role: Role) -> bool {
+    if role == Role::Balance {
+        return crate::balance::asked() || balances();
+    }
     let set = set();
     if set == Set::Off && specular().is_none() {
         return false;
@@ -443,6 +458,82 @@ fn chroma_scrub() -> bool {
     *ON.get_or_init(|| chroma_scrub_for(std::env::var_os("LARP_AMBIENT_CHROMA_SCRUB").as_deref()))
 }
 
+/// `LARP_AMBIENT_HUE=0` compares the title's light, the estimate and the floor channel by channel
+/// without rays, as before. The largest of each channel is a greyer light than any of the three:
+/// the sky's blue left the shade, and coloured lamps faded at night.
+fn keeps_hue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_AMBIENT_HUE").is_some_and(|v| v == "0"))
+}
+
+/// `LARP_AMBIENT_SKY=0`: without rays every reflection ray that found nothing gives the grey light
+/// around, out of doors too, as before; `1`: the sky, but no brighter than half as much again as
+/// the light around. Otherwise the clearer the sky's place is, the nearer to all of it.
+fn sky() -> u32 {
+    static ON: OnceLock<u32> = OnceLock::new();
+    *ON.get_or_init(|| sky_for(std::env::var("LARP_AMBIENT_SKY").ok().as_deref()))
+}
+
+fn sky_for(set: Option<&str>) -> u32 {
+    match set.map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 4,
+        _ => 4 | 16,
+    }
+}
+
+/// `LARP_AMBIENT_LEFT=1`: without rays the title's leftover light may be half as bright again as
+/// the estimate, as before. Held to it, the beach and a street at night came nearer to the
+/// picture with rays.
+fn less_left() -> u32 {
+    static ON: OnceLock<u32> = OnceLock::new();
+    *ON.get_or_init(|| if std::env::var_os("LARP_AMBIENT_LEFT").is_some_and(|v| v == "1") { 0 } else { 8 })
+}
+
+/// Whether the title's white balance gets the light around from the stand-in ([`crate::balance`]).
+fn balances() -> bool {
+    crate::balance::answers() && !crate::rt::on() && matches!(set(), Set::Estimate(_)) && matches!(tried(), 0 | NOW)
+}
+
+/// The cells and where in them the slow mean of the light is, for the white balance.
+pub(crate) fn mean_light() -> Option<(&'static ID3D12Resource, u32)> {
+    if !balances() {
+        return None;
+    }
+    Some((&pass()?.cells, CELLS as u32))
+}
+
+/// The light tried out now, by its number (0: what is set).
+pub(crate) fn tried() -> u64 {
+    TRIED.load(AtomicOrdering::Relaxed)
+}
+
+/// The passes' `looks`.
+fn looks() -> u32 {
+    let own = match TRIED.load(AtomicOrdering::Relaxed) {
+        0 | NOW => u32::from(keeps_hue()) << 1 | sky() | less_left(),
+        1 | TITLE => 0,
+        _ => 2 | 4 | 8 | 16,
+    };
+    u32::from(chroma_scrub()) | own
+}
+
+/// The light tried out now (0: what is set), for pictures of the same place side by side.
+static TRIED: AtomicU64 = AtomicU64::new(0);
+const TITLE: u64 = 3;
+const NOW: u64 = 4;
+
+/// The names [`try_light`] takes.
+pub const LIGHTS: [&str; 4] = ["channels", "unbalanced", "title", "now"];
+
+/// Tries one of [`LIGHTS`]: channel by channel; as set, but with the title's own white balance;
+/// the title's own output without the stand-in; or as set (diagnostics). Any other name goes back
+/// to what is set.
+pub fn try_light(name: &str) {
+    let n = LIGHTS.iter().position(|l| *l == name).map_or(0, |i| i as u64 + 1);
+    TRIED.store(n, AtomicOrdering::Relaxed);
+}
+
 fn chroma_scrub_for(env: Option<&std::ffi::OsStr>) -> bool {
     env.is_some_and(|v| v == "1")
 }
@@ -473,7 +564,8 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
-    uint chroma_scrub;
+    uint looks; // 1: the chroma scrub; 2: brightness, not channels, is compared (`keeps_hue`);
+                // 4: reflections of the open sky stay (`keeps_sky`); 8: less light in the shade
     float least;
     uint hybrid;
     uint frame_lo;
@@ -549,6 +641,34 @@ float3 limit_probe_light(float3 was, float3 found, float ceiling, uint no_ray) {
     }
     float top = max(dot(found, LUMA) * ceiling, 1e-6);
     return was * min(1.0, top / max(dot(was, LUMA), 1e-6));
+}
+
+// The two sums the raise makes where there are no rays, by brightness instead of channel by
+// channel ([`keeps_hue`]): the larger (or the smaller) of each channel is a greyer colour than
+// either light has.
+// `has` with what it lacks of `to`'s brightness added, in the colour of `to`.
+float3 raise_to(float3 has, float3 to) {
+    float have = dot(has, LUMA), want = dot(to, LUMA);
+    return want > have ? has + to * (1.0 - have / want) : has;
+}
+// `was`, no brighter than `ceiling` times `found`. Just over that it keeps its own colour (the
+// sky's in the shade); the further over, the more it takes `found`'s: the sky's light in a room
+// is many times the room's, and would turn it blue.
+float3 hold_to(float3 was, float3 found, float ceiling) {
+    was = finite3(was) ? max(was, 0.0) : 0.0;
+    float3 top = max(found, 0.0) * ceiling;
+    float have = dot(was, LUMA), most_luma = dot(top, LUMA);
+    if (have <= most_luma) return was;
+    float trust = most_luma / have;
+    return lerp(top, was * trust, trust);
+}
+
+// How surely a ray that found nothing did see the sky, by the light around against the sky's
+// (without rays only). In the open air by day the two are near each other; the sky is hundreds
+// of times a room's light, and at night far under a lit street's or a room's.
+float open_air(float around, float sky) {
+    float ratio = around / max(sky, 1e-6);
+    return smoothstep(0.04, 0.15, ratio) * (1.0 - smoothstep(4.0, 12.0, ratio));
 }
 
 float3 mix_specular(float3 found, float3 sky, float share) {
@@ -946,6 +1066,10 @@ RWTexture2D<float3> radiance : register(u0);
 void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
+#ifdef STABLE_AMBIENT
+    float peak = 0.0;
+    float3 brightest = 0.0;
+#endif
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
@@ -955,12 +1079,42 @@ void keep(uint3 at : SV_DispatchThreadID) {
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
-        sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+        float3 sample_rgb = once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+        sum += sample_rgb;
+#ifdef STABLE_AMBIENT
+        float y_sample = dot(sample_rgb, LUMA);
+        if (y_sample > peak) brightest = sample_rgb;
+        peak = max(peak, y_sample);
+#endif
 #ifdef WORLD_CACHE
         if (x==2 && y==2 && camera_valid!=0 && no_ray!=0) cells[WORLD_RGB+at.y*CX+at.x]=float4(c,1);
 #endif
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    uint cell_id = at.y * CX + at.x;
+    float raw_peak = 1.0;
+#ifdef STABLE_AMBIENT
+    // Only RGB is gathered. Keep the unfiltered peak in alpha so a steady
+    // lamp passes in full on its second frame, even after a limited onset.
+    if (no_ray != 0 && camera_valid != 0) {
+        float4 meta = cells[MEAN_META];
+        uint lo = asuint(meta.x), hi = asuint(meta.y);
+        bool adjacent = frame_lo == lo + 1u && frame_hi == hi + uint(lo == 0xffffffffu);
+        float4 prior = cells[cell_id];
+        raw_peak = peak;
+        if (meta.z == 1.0 && time_ms - asuint(meta.w) <= 100u &&
+            length(cells[MEAN_META + 1].xyz - camera_at.xyz) < 1.25 &&
+            dot(cells[MEAN_META + 3].xyz, camera_forward.xyz) > 0.95) {
+            if (frame_lo == lo && frame_hi == hi) return;
+            float3 rest = max(sum - brightest, 0.0);
+            if (adjacent && finite1(prior.w) && peak > max(1.0, 2.0 * prior.w)
+                    && peak > dot(rest, LUMA)) {
+                float limit = max(1.0, 4.0 * dot(rest, LUMA) / 24.0);
+                sum = rest + brightest * (limit / peak);
+            }
+        }
+    }
+#endif
+    cells[cell_id] = float4(sum / 25.0, raw_peak);
 #ifdef WORLD_CACHE
     if(at.x==0&&at.y==0)world_meta(WORLD_RGB_META);
 #endif
@@ -1284,7 +1438,24 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     }
 #endif
 #ifdef BOUND_SKY
-    reflected[at.xy] = mix_specular(found, reflected[at.xy], constant);
+    float3 sky = reflected[at.xy];
+    float3 mixed = mix_specular(found, sky, constant);
+    if (no_ray != 0 && (looks & 4) != 0 && finite3(sky) && level > 0.0) {
+        // Out of doors the title's own answer for such a ray, the sky, is the right one: the grey
+        // light around took the blue off the sea, wet sand, roads and glass. No brighter than a
+        // little over the light here, so what stands under a roof does not shine.
+        sky = max(sky, 0.0);
+        float around = dot(found, LUMA) / level;
+        float3 here = local_probe((float2(at.xy) + 0.5) / float2(w, h), found / level);
+        float lit = max(dot(here, LUMA), around);
+        // The nearer the light here is to the sky's, the less stands over it: the open sea and
+        // the sand mirror all of the sky, a street under trees only what it is lit by.
+        float ratio = lit / max(dot(sky, LUMA), 1e-6);
+        float room = (looks & 16) != 0 ? lerp(1.5, 6.0, smoothstep(0.15, 0.35, ratio)) : 1.5;
+        float3 held = cap_luma(sky, room * lit);
+        mixed = lerp(mixed, held, open_air(around, dot(sky, LUMA)));
+    }
+    reflected[at.xy] = mixed;
 #else
     reflected[at.xy] = found;
 #endif
@@ -1371,10 +1542,12 @@ void raise_without_depth(uint3 at : SV_DispatchThreadID) {
     float3 observed = min(max(room.rgb, 0.0), max(recent.rgb, 0.0));
     float luminance = dot(observed, LUMA);
     float adaptive = FLOOR > 0.0 ? min(FLOOR, max(min(FLOOR, 0.01), luminance * 0.25)) : 0.0;
-    float3 estimate = cap_luma(max(observed * (0.35 * level), adaptive * float3(1.0, 0.96, 0.92)), 0.15);
+    float3 room_part = observed * (0.35 * level), floor_part = adaptive * float3(1.0, 0.96, 0.92);
+    bool hue = (looks & 2) != 0;
+    float3 estimate = cap_luma(hue ? raise_to(room_part, floor_part) : max(room_part, floor_part), 0.15);
     int2 p = int2(at.xy);
     float3 was = unpack(light[p]);
-    light[p] = pack(max(was, estimate));
+    light[p] = pack(hue ? raise_to(was, estimate) : max(was, estimate));
 }
 
 [RootSignature(RS)]
@@ -1486,7 +1659,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
         : 0.0;
     float3 floor_light = floor_tint * (adaptive_floor * open);
     if (no_ray != 0) floor_light = max(floor_light, points[POINTS_READY].w * level * open);
-    found = (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
+    bool hue = no_ray != 0 && (looks & 2) != 0;
+    if (hue && finite3(found)) {
+        found = raise_to(max(found, 0.0), floor_light);
+    } else
+#ifdef TINTED_FILL
+    // Keep the safety floor in luminance without whitening warm or cool bounce.
+    if (no_ray != 0 && !any(isnan(found)) && !any(isinf(found))) {
+        found = max(found, 0.0);
+        float missing = saturate(1.0 - dot(found, LUMA) / max(dot(floor_light, LUMA), 1e-6));
+        found = lerp(max(found, floor_light), found + missing * floor_light, 0.65);
+    } else
+#endif
+    {
+        found = (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
+    }
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
     // Magenta/violet garbage the probes' memory held (green far under red and
@@ -1498,8 +1685,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
-        // Opt-in chromatic probe-garbage scrub (`LARP_AMBIENT_CHROMA_SCRUB=1`):
+    if ((looks & 3) != 0) {
+        // Chromatic probe-garbage scrub (`LARP_AMBIENT_CHROMA_SCRUB=1`, and where the light
+        // keeps its hue: compared channel by channel such light lost its colour by itself):
         // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
         // spikes left by unbuilt/stale screen probes on thin foliage edges.
         // Daylight, blue sky, coastal/deep water tones, warm sunset/lamp light,
@@ -1509,9 +1697,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
-    was = limit_probe_light(was, found, most, no_ray);
+    was = hue ? hold_to(was, found, (looks & 8) != 0 ? 1.0 : min(most, 1.5)) : limit_probe_light(was, found, most, no_ray);
     // Never under `least` times the estimate (1 without rays; the band's with them).
-    float3 now = max(was, found * least);
+    float3 now = hue ? raise_to(was, found * least) : max(was, found * least);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -1630,9 +1818,14 @@ fn turn_hold_enabled() -> bool {
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let turn_hold_def = if turn_hold_enabled() { "#define TURN_HOLD\n" } else { "" };
+    // Both only where there is no ray tracing (`no_ray`), and only when asked for with `1`, as in
+    // NoMesh 0.8.11: a limit on one-frame light spikes, and a floor that keeps the light's color.
+    let on = |name: &str| std::env::var(name).as_deref().map(str::trim) == Ok("1");
+    let stable = if on("LARP_AMBIENT_STABLE") { "#define STABLE_AMBIENT\n" } else { "" };
+    let tint = if on("LARP_AMBIENT_TINTED_FILL") { "#define TINTED_FILL\n" } else { "" };
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
-            &format!("#define {part}\n{turn_hold_def}#define HOLD {:?}\n#define FLOOR {:?}\n{SOURCE}", hold(), floor_level()),
+            &format!("#define {part}\n{stable}{tint}{turn_hold_def}#define HOLD {:?}\n#define FLOOR {:?}\n{SOURCE}", hold(), floor_level()),
             entry,
             s!("cs_5_1"),
         )?;
@@ -1710,7 +1903,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     } else { None };
     let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
     let reflect = if fill_asked() { None } else { pipeline("REFLECT", s!("reflect_light")).ok() };
-    let bound = if specular().is_some_and(|s| s.sky > 0.0) {
+    let bound = if specular().is_some_and(|s| s.sky > 0.0) || (!crate::rt::on() && sky() != 0) {
         pipeline("BOUND\n#define BOUND_SKY", s!("bound_light")).or_else(|_| pipeline("BOUND", s!("bound_light")))
     } else {
         pipeline("BOUND", s!("bound_light"))
@@ -2074,7 +2267,7 @@ pub(crate) fn reflection_fill(list: &HostList, views: &Views, world_depth: bool)
     let Some(Specular { share, sky }) = specular() else {
         return false;
     };
-    if !(bound_asked() || fill_asked()) {
+    if !(bound_asked() || fill_asked()) || TRIED.load(AtomicOrdering::Relaxed) == TITLE {
         return false;
     }
     let Some(pass) = pass() else {
@@ -2100,6 +2293,7 @@ pub(crate) fn reflection_fill(list: &HostList, views: &Views, world_depth: bool)
     for (to, v) in words.iter_mut().zip([share, sky]) {
         *to = v.to_bits();
     }
+    words[12] = looks();
     words[38] = u32::from(!crate::rt::on());
     if words[38] != 0 {
         let size = if world_depth { views.depth_size } else { views.size };
@@ -2207,6 +2401,9 @@ pub(crate) fn resolve_without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR
     if crate::rt::on() || !larp_shader::emit::host_is_amd() || !larp_shader::emit::mesh_emulation() {
         return false;
     }
+    if TRIED.load(AtomicOrdering::Relaxed) == TITLE {
+        return false;
+    }
     let Set::Estimate(level) = set() else { return false };
     let Some(pass) = pass() else { return false };
     let Some(pipeline) = &pass.raise_without_depth else { return false };
@@ -2214,6 +2411,7 @@ pub(crate) fn resolve_without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR
     words[0] = level.to_bits();
     words[6] = size[0];
     words[7] = size[1];
+    words[12] = looks();
     words[38] = 1;
     camera_words(&mut words, size, crate::frame::current(), None);
     list.ambient_used();
@@ -2237,6 +2435,9 @@ pub(crate) fn resolve_without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR
 }
 
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+    if TRIED.load(AtomicOrdering::Relaxed) == TITLE && role != Role::Radiance {
+        return false;
+    }
     let Some(pass) = pass() else {
         return false;
     };
@@ -2244,7 +2445,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // share of the title's sky kept); the keep runs for either stand-in.
     let (level, constant) = match (role, set(), specular()) {
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
-        (Role::Miss, _, None) => return false,
+        (Role::Miss, _, None) | (Role::Balance, ..) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
@@ -2280,7 +2481,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[MOST] = most.to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
-    words[12] = u32::from(chroma_scrub());
+    words[12] = looks();
     words[LEAST] = least.to_bits();
     words[38] = u32::from(!crate::rt::on());
     let hybrid = pass.hybrid.as_ref().filter(|_| !crate::rt::on());
@@ -2310,6 +2511,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Role::Radiance => "layer: ambient radiance",
         Role::Air | Role::Alpha => "layer: ambient volume",
         Role::Miss => "layer: ambient directional reflection",
+        Role::Balance => "layer: white balance",
     });
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -2373,6 +2575,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if words[38] != 0 { run(&pass.gather, 5, 6, 1); } else { run(&pass.gather, 10, 12, 1); }
                 run(pass.reflect.as_ref().unwrap(), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
+            Role::Balance => {}
         }
     }
     true
@@ -2406,12 +2609,14 @@ mod tests {
             ("SNAPSHOT", s!("snapshot")),
             ("LINK_HISTORY", s!("link_history")),
             ("TRACE_DIFFUSE", s!("trace_diffuse")),
+            ("RAISE\n#define TINTED_FILL\n#define STABLE_AMBIENT", s!("raise")),
             ("RAISE", s!("raise")),
             ("RAISE", s!("raise_without_depth")),
             ("AIR", s!("clear_air")),
             ("AIR\n#define AIR_ROOM", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
+            ("BOUND\n#define BOUND_SKY", s!("bound_light")),
         ];
         for (part, entry) in passes {
             let code = crate::host::compile(&format!("#define {part}\n#define FLOOR 0.55\n{SOURCE}"), entry, s!("cs_5_1"));
@@ -2515,6 +2720,295 @@ mod tests {
         }
     }
 
+
+    /// The light the raise leaves in the middle of the picture on the card, as red, green and
+    /// blue: a wall 5 m away that sends out `room` all over, and the light `title` the title's
+    /// resolve left. After as many frames as the slow mean needs. The way of driving the passes
+    /// on a device of the test's own is Vilocity's (30eb28be3c and before, GPL-3.0-or-later).
+    fn raised_on_the_card(room: [f32; 3], title: [f32; 3], looks: u32) -> Option<[f32; 3]> {
+        both_on_the_card(room, title, [0.0; 3], looks).map(|b| b[0])
+    }
+
+    /// And what [`without_depth`]'s pass leaves of `sky` in the reflections' image.
+    fn both_on_the_card(room: [f32; 3], title: [f32; 3], sky: [f32; 3], looks: u32) -> Option<[[f32; 3]; 2]> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+        const W: u32 = 320;
+        const H: u32 = 180;
+        // The layer's own device first: turning the debug layer on for it ends those made before.
+        let _ = host();
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain creation; a machine without a card makes the test pass by itself.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return None;
+        }
+        let device = device?;
+        let made = |heap: D3D12_HEAP_TYPE, desc: D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES| {
+            let mut r: Option<ID3D12Resource> = None;
+            let heap = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+            // SAFETY: a plain creation on the test's device.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }.expect("a resource");
+            r.expect("a resource")
+        };
+        let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+        let buffer = |heap, bytes, flags, state| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: one,
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            made(heap, desc, state)
+        };
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let (copy_to, unordered, read, from) = (
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        let image = |format, flags| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(W),
+                Height: H,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: one,
+                Flags: flags,
+                ..Default::default()
+            };
+            made(D3D12_HEAP_TYPE_DEFAULT, desc, copy_to)
+        };
+        let pass = make(&device, |bytes| Some(buffer(D3D12_HEAP_TYPE_DEFAULT, bytes, uav, D3D12_RESOURCE_STATE_COMMON))).expect("the passes");
+        let depth = image(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        let light = image(DXGI_FORMAT_R32G32B32A32_FLOAT, uav);
+        let raised = image(DXGI_FORMAT_R32_UINT, uav);
+        let mirror = image(DXGI_FORMAT_R32G32B32A32_FLOAT, uav);
+        let bound = compile_bound(&device);
+        let texels = (W * H) as usize;
+        let small = u64::from(W * H) * 4;
+        let up = buffer(D3D12_HEAP_TYPE_UPLOAD, small * 10, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let back = buffer(D3D12_HEAP_TYPE_READBACK, small * 5, D3D12_RESOURCE_FLAG_NONE, copy_to);
+        let at_texels = |resource: &ID3D12Resource, offset: u64, format: DXGI_FORMAT, texel: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer; the location never releases it.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: offset,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: W, Height: H, Depth: 1, RowPitch: W * texel },
+                },
+            },
+        };
+        let whole = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // R9G9B9E5 as the shaders pack it.
+        let packed = |c: [f32; 3]| {
+            let top = c[0].max(c[1]).max(c[2]).max(1e-9);
+            let e = (top.log2().floor() as i32 + 16).clamp(0, 31);
+            let m = c.map(|v| ((v * (24.0 - e as f32).exp2() + 0.5) as u32).min(511));
+            m[0] | m[1] << 9 | m[2] << 18 | (e as u32) << 27
+        };
+        let mut words = [0u32; WORDS];
+        for (to, v) in words.iter_mut().zip([0.72f32, 0.0, 0.0, 0.6, 0.1, 0.45]) {
+            *to = v.to_bits();
+        }
+        (words[6], words[7], words[8]) = (W, H, 0.5f32.to_bits());
+        (words[MOST], words[LEAST]) = (4f32.to_bits(), 1f32.to_bits());
+        (words[12], words[38]) = (looks, 1);
+        // SAFETY: each frame's list has run (its fence reached) before the next touches anything;
+        // every copy stays inside the buffers made above, whose row pitches are multiples of 256.
+        unsafe {
+            let mut to = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut to)).expect("mapped");
+            let lights = vec![[room[0], room[1], room[2], 1.0f32]; texels];
+            std::ptr::copy_nonoverlapping(lights.as_ptr().cast::<u8>(), to.cast::<u8>(), lights.len() * 16);
+            let depths = vec![0.1f32 / 5.0; texels];
+            std::ptr::copy_nonoverlapping(depths.as_ptr().cast::<u8>(), to.cast::<u8>().add(texels * 16), texels * 4);
+            let titles = vec![packed(title); texels];
+            std::ptr::copy_nonoverlapping(titles.as_ptr().cast::<u8>(), to.cast::<u8>().add(texels * 20), texels * 4);
+            let skies = vec![[sky[0], sky[1], sky[2], 1.0f32]; texels];
+            std::ptr::copy_nonoverlapping(skies.as_ptr().cast::<u8>(), to.cast::<u8>().add(texels * 24), texels * 16);
+            up.Unmap(0, None);
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 4,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .expect("a heap");
+            let step = u64::from(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
+            let (cpu, gpu) = (heap.GetCPUDescriptorHandleForHeapStart(), heap.GetGPUDescriptorHandleForHeapStart());
+            let slot = |i: u64| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + i * step };
+            device.CreateShaderResourceView(&depth, None, cpu);
+            device.CreateUnorderedAccessView(&light, None, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step as usize });
+            device.CreateUnorderedAccessView(&raised, None, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 2 * step as usize });
+            device.CreateUnorderedAccessView(&mirror, None, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 3 * step as usize });
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("a queue");
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
+            list.Close().expect("closed");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            let turn = |r: &ID3D12Resource, from, to| list.ResourceBarrier(&[crate::host::transition(r, from, to)]);
+            for frame in 1..=20u64 {
+                alloc.Reset().expect("reset");
+                list.Reset(&alloc, None).expect("reset");
+                list.CopyTextureRegion(&whole(&light), 0, 0, 0, &at_texels(&up, 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 16), None);
+                list.CopyTextureRegion(&whole(&depth), 0, 0, 0, &at_texels(&up, small * 4, DXGI_FORMAT_R32_FLOAT, 4), None);
+                list.CopyTextureRegion(&whole(&raised), 0, 0, 0, &at_texels(&up, small * 5, DXGI_FORMAT_R32_UINT, 4), None);
+                list.CopyTextureRegion(&whole(&mirror), 0, 0, 0, &at_texels(&up, small * 6, DXGI_FORMAT_R32G32B32A32_FLOAT, 16), None);
+                turn(&light, copy_to, unordered);
+                turn(&mirror, copy_to, unordered);
+                turn(&raised, copy_to, unordered);
+                turn(&depth, copy_to, read);
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&pass.root);
+                words[15] = frame as u32;
+                list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, slot(0));
+                list.SetComputeRootDescriptorTable(2, slot(1));
+                list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                let run = |pso: &ID3D12PipelineState, x, y| {
+                    list.SetPipelineState(pso);
+                    list.Dispatch(x, y, 1);
+                    uav_barrier(&list);
+                };
+                run(&pass.keep, 8, 9);
+                run(&pass.mean, 1, 1);
+                list.SetComputeRootDescriptorTable(2, slot(2));
+                run(&pass.place, 8, 9);
+                run(&pass.gather, 5, 6);
+                run(&pass.raise, W.div_ceil(8), H.div_ceil(8));
+                let mut miss = words;
+                (miss[0], miss[1]) = (0.75f32.to_bits(), 0);
+                list.SetComputeRoot32BitConstants(0, WORDS as u32, miss.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(2, slot(3));
+                run(&bound, W.div_ceil(8), H.div_ceil(8));
+                turn(&mirror, unordered, from);
+                list.CopyTextureRegion(&at_texels(&back, small, DXGI_FORMAT_R32G32B32A32_FLOAT, 16), 0, 0, 0, &whole(&mirror), None);
+                turn(&mirror, from, copy_to);
+                turn(&raised, unordered, from);
+                list.CopyTextureRegion(&at_texels(&back, 0, DXGI_FORMAT_R32_UINT, 4), 0, 0, 0, &whole(&raised), None);
+                turn(&raised, from, copy_to);
+                turn(&light, unordered, copy_to);
+                turn(&depth, read, copy_to);
+                list.Close().expect("closed");
+                queue.ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
+                queue.Signal(&fence, frame).expect("signalled");
+                // With no event the call returns once the fence is reached.
+                fence.SetEventOnCompletion(frame, windows::Win32::Foundation::HANDLE::default()).expect("done");
+                assert!(device.GetDeviceRemovedReason().is_ok(), "the device was lost in frame {frame}");
+            }
+            let mut to = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut to)).expect("mapped");
+            let v = to.cast::<u32>().add((H / 2 * W + W / 2) as usize).read_unaligned();
+            let seen = to.cast::<u8>().add(texels * 4).cast::<[f32; 4]>().add((H / 2 * W + W / 2) as usize).read_unaligned();
+            back.Unmap(0, None);
+            let scale = ((v >> 27) as f32 - 24.0).exp2();
+            Some([[v & 511, v >> 9 & 511, v >> 18 & 511].map(|m| m as f32 * scale), [seen[0], seen[1], seen[2]]])
+        }
+    }
+
+    /// The reflections' pass with the title's sky read, whatever this machine's own card has.
+    fn compile_bound(device: &ID3D12Device) -> ID3D12PipelineState {
+        let code = crate::host::compile(&format!("#define BOUND\n#define BOUND_SKY\n#define FLOOR 0.15\n{SOURCE}"), s!("bound_light"), s!("cs_5_1"))
+            .expect("the pass");
+        // SAFETY: the root signature is inside the shader; plain creations.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).expect("a root signature");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState(&desc).expect("a pipeline")
+        }
+    }
+
+    /// Without rays the sea, wet sand and glass keep the sky by day; a room, and a lit street at
+    /// night, keep the light around, as before.
+    #[test]
+    fn reflections_without_rays_keep_the_open_sky() {
+        let day = [0.45, 0.65, 1.0];
+        let of = |room, sky, looks| both_on_the_card(room, [0.0; 3], sky, looks).map(|b| b[1]);
+        let Some(before) = of([0.7, 0.6, 0.45], day, 2) else { return };
+        let beach = of([0.7, 0.6, 0.45], day, 6).unwrap();
+        println!("the beach: before {before:?}, now {beach:?}");
+        assert!(colour(before) < 0.05, "{before:?}");
+        assert!((0..3).all(|i| (beach[i] / day[i] - 1.0).abs() < 0.05), "{beach:?}");
+        // A shaded street: the sky's colour, no brighter than half as much again as the street.
+        let street = [0.15, 0.13, 0.1];
+        let shade = of(street, day, 6).unwrap();
+        println!("the shaded street: {shade:?}");
+        assert!(colour(shade) > 0.4 && luma(shade) < 1.6 * luma(street), "{shade:?}");
+        // Without the cap: a sky far over the open sea's light is mirrored whole, the shaded
+        // street stays as it was, and nothing changes in a room or at night (below).
+        let bright = day.map(|c| c * 3.0);
+        let (capped, open) = (of([0.7, 0.6, 0.45], bright, 6).unwrap(), of([0.7, 0.6, 0.45], bright, 22).unwrap());
+        println!("the beach under a bright sky: capped {capped:?}, now {open:?}");
+        assert!(luma(capped) < 0.6 * luma(bright) && luma(open) > 0.7 * luma(bright), "{capped:?} {open:?}");
+        let shade_now = of([0.09, 0.08, 0.06], day, 22).unwrap();
+        println!("the dark street: {shade_now:?}");
+        assert!(luma(shade_now) < 1.6 * luma([0.09, 0.08, 0.06]), "{shade_now:?}");
+        for (what, room, sky) in [("a room", [0.05, 0.045, 0.04], [6.0, 9.0, 15.0]), ("the night", [0.05, 0.045, 0.04], [0.001, 0.0015, 0.003])] {
+            let (old, new) = (of(room, sky, 2).unwrap(), of(room, sky, 22).unwrap());
+            assert!((0..3).all(|i| (new[i] - old[i]).abs() < 0.02 * old[i]), "{what}: {old:?} {new:?}");
+        }
+    }
+
+    fn luma(c: [f32; 3]) -> f32 {
+        c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
+    }
+
+    /// 0 for grey, 1 for a colour that lacks one of the three.
+    fn colour(c: [f32; 3]) -> f32 {
+        1.0 - c[0].min(c[1]).min(c[2]) / c[0].max(c[1]).max(c[2]).max(1e-9)
+    }
+
+    /// Without rays the light keeps its colour: a street under a red sign, the shade under a blue
+    /// sky. Channel by channel both came out greyer.
+    #[test]
+    fn light_without_rays_keeps_its_colour() {
+        let sign = [0.045, 0.004, 0.006];
+        let sky = [0.33, 0.52, 0.95];
+        let ground = [0.55, 0.45, 0.32];
+        for (what, room, title, own, least) in [("the sign", sign, [0.0; 3], colour(sign), 0.6), ("the shade", ground, sky, colour(sky), 0.95)] {
+            let Some(before) = raised_on_the_card(room, title, 0) else { return };
+            let now = raised_on_the_card(room, title, 2).unwrap();
+            println!("{what}: before {before:?} ({:.2}), now {now:?} ({:.2}), its own {own:.2}", colour(before), colour(now));
+            assert!(colour(now) > colour(before) + 0.1 && colour(now) > least * own, "{what}: {before:?} {now:?}");
+            // As bright as before, but for what the larger of each channel added and the smaller took.
+            assert!((0.6..1.15).contains(&(luma(now) / luma(before))), "{what}: {before:?} {now:?}");
+        }
+    }
+
+    /// Indoors the title's light is the sky's, many times the room's: it may not turn the room
+    /// blue, nor bright; and a black room keeps the floor's light.
+    #[test]
+    fn the_skys_light_does_not_turn_a_room_blue() {
+        let room = [0.05, 0.042, 0.03];
+        let Some(before) = raised_on_the_card(room, [3.0, 5.0, 9.0], 0) else { return };
+        let now = raised_on_the_card(room, [3.0, 5.0, 9.0], 2).unwrap();
+        println!("the room: before {before:?}, now {now:?}");
+        assert!(now[2] < now[0], "blue: {now:?}");
+        assert!((0.9..1.1).contains(&(luma(now) / luma(before))), "{before:?} {now:?}");
+        let dark = raised_on_the_card([0.0; 3], [0.0; 3], 2).unwrap();
+        assert!((0.008..0.012).contains(&luma(dark)), "{dark:?}");
+    }
 
     #[test]
     fn v100_ambient_pipeline_test() {

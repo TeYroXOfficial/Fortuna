@@ -1483,18 +1483,17 @@ impl State {
 
     /// Only called for uncommitted pages, including the tail of a growing block.
     fn commit(&self, page: u32, pages: u32) -> bool {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
-        let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+        let done = unsafe { crate::commit::commit(at, len, windows_sys::Win32::System::Memory::PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
-        if done.is_null() {
+        if let Err(code) = done {
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
-                error = std::io::Error::last_os_error().to_string(),
+                error = std::io::Error::from_raw_os_error(code as i32).to_string(),
                 "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
             );
             return false;
@@ -2449,7 +2448,9 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
     } else {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
-    let most = ELASTIC_MOST.load(Relaxed);
+    // No growth while the PC itself is short of memory; shrinking goes on
+    // (VODKA v0.9.1 cd44b4d4, GPL-3.0-or-later).
+    let most = if crate::heaps::low_ram() { 0 } else { ELASTIC_MOST.load(Relaxed) };
     let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
     let (used, budget) = title_use();
     if next(used, budget) == budget {

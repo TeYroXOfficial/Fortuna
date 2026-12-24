@@ -30,6 +30,8 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     unsafe { larp_loader::sun::install(blake3_hex, base) };
     // SAFETY: as above.
     unsafe { crate::autosave::install(blake3_hex, base) };
+    node_lock::install(blake3_hex, base);
+    node_wait::install(blake3_hex, base);
     // Cache the switch before title threads run, even with the detour off.
     #[cfg(feature = "diagnostics")]
     larp_gpu::fence::waits::enabled();
@@ -57,6 +59,20 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
         Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
     }
 }
+
+const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// A switch's value, `default` where it is not set or not understood.
+fn switch_on(value: Option<&str>, default: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("" | "0" | "off" | "false" | "no") => false,
+        _ => default,
+    }
+}
+
+mod node_lock;
+mod node_wait;
 
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
@@ -1898,8 +1914,20 @@ extern "system" fn phases_created() -> u64 {
     larp_gpu::pipeline::with_render_phase_preloads(|| {
         let result = original();
         larp_hle::modules::d3d12x::wait_until_all_made();
+        PHASES_BUILT.store(true, Ordering::Release);
         result
     })
+}
+
+/// The title's render phases are built.
+static PHASES_BUILT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's frame reset may be asked for: it reads what the title makes only on its way to
+/// the world (a null at title+0x577D480, on a change of upscaler in the first seconds), and the render
+/// phases are built after all of it. Where their build is not hooked nothing tells, and it is asked for
+/// at once. (Voidopcode / Vilocity 113ec40c08, GPL-3.0-or-later.)
+fn reset_may_be_asked(hooked: bool, built: bool) -> bool {
+    built || !hooked
 }
 
 /// Detours the routine that builds the title's render phases in the image
@@ -1958,7 +1986,9 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
-    larp_hle::dlss::render_frame_begins();
+    if reset_may_be_asked(PHASES_CREATE.load(Ordering::Relaxed) != 0, PHASES_BUILT.load(Ordering::Acquire)) {
+        larp_hle::dlss::render_frame_begins();
+    }
     original(token)
 }
 
@@ -3359,6 +3389,12 @@ mod instance_list {
         }
 
         #[test]
+    fn a_frame_reset_waits_for_the_render_phases_where_they_are_hooked() {
+        assert!(!crate::hooks::reset_may_be_asked(true, false));
+        assert!(crate::hooks::reset_may_be_asked(true, true) && crate::hooks::reset_may_be_asked(false, false));
+    }
+
+    #[test]
         fn only_the_checked_span_and_full_entry_are_accepted() {
             let l = list();
             let layout = Layout::checked(BASE, SIZE, l).unwrap();

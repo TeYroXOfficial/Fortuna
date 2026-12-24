@@ -2273,6 +2273,12 @@ fn phase_seed_kind(phase: usize) -> PhaseSeedKind {
     }
 }
 
+/// Sets the start events the scheduler holds back until a batch's end, for a push that waits for
+/// room in the title's ring (`crate::phase_room`): with none set no thread would make any.
+pub(crate) fn phases_run() {
+    lpt_flush_pending_wakes();
+}
+
 #[inline]
 fn lpt_flush_pending_wakes() {
     let n = LPT_PENDING_LEN.swap(0, Ordering::AcqRel);
@@ -4744,7 +4750,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     let moved: Vec<larp_loader::Moved> = s
         .tables
         .iter()
-        .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+        .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields, negated: &[] })
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.

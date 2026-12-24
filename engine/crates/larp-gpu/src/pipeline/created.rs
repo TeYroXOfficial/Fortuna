@@ -398,11 +398,16 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
     // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
     // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
     // key without a terminator. Stop on a real read error.
-    const MAX_LINE: usize = 32 + 2 + 1; // key, CRLF, and one byte to detect an overlong line
+    // Use one read bound. Only the prefix check below decides where a
+    // text editor's UTF-8 signature is allowed.
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    const MAX_LINE: usize = BOM.len() + 32 + 2 + 1; // BOM, key, CRLF, overflow byte
+    let mut first = true;
     let mut keys = HashSet::new();
     let mut buf = Vec::with_capacity(MAX_LINE);
     loop {
         buf.clear();
+        let at_start = std::mem::take(&mut first);
         match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(MAX_LINE) => {
@@ -413,7 +418,8 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
             }
             Ok(_) => {}
         }
-        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        let buf = if at_start { buf.strip_prefix(BOM).unwrap_or(&buf) } else { &buf };
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(buf);
         if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             let key = std::str::from_utf8(line).expect("ASCII hex");
             if !keys.contains(key) {
@@ -1274,6 +1280,32 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_hints_accept_a_utf8_signature_only_at_byte_zero() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        for ending in ["", "\n", "\r\n"] {
+            let text = format!("\u{feff}{a}{ending}");
+            let reader = BufReader::with_capacity(1, text.as_bytes());
+            assert_eq!(read_key_lines(reader), HashSet::from([a.to_owned()]));
+        }
+        for prefix in ["", "\u{feff}", "\u{feff}\u{feff}"] {
+            let text = format!("{prefix}{a}0\n\u{feff}{a}\n{b}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([b.to_owned()]));
+        }
+    }
+
+    #[test]
+    fn embedded_signatures_reject_only_the_affected_hint() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        let c = "11111111111111111111111111111111";
+        for bad in [format!("\u{feff}{b}"), format!("{}\u{feff}{}", &b[..16], &b[16..])] {
+            let text = format!("{a}\r\n{bad}\r\n{c}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([a.to_owned(), c.to_owned()]));
+        }
+    }
+
+    #[test]
     fn malformed_pipeline_hints_cannot_hide_later_drawn_or_quad_keys() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("larp-hints-{}-{nonce}", std::process::id()));
@@ -1403,4 +1435,65 @@ mod tests {
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)
     }
+}
+
+/// The mesh pipelines a player's folder lists (`LARP_TEST_PIPELINES`, only read), made as the
+/// engine makes them for the emulation: how many go in batches, how many of them only since their
+/// pixel program may store, and the rest. `LARP_TEST_ROUNDS`: about how many.
+#[test]
+#[ignore = "needs the pipelines a run of the title listed"]
+fn listed_mesh_pipelines_go_in_batches() {
+    let dir = std::path::PathBuf::from(std::env::var_os("LARP_TEST_PIPELINES").expect("LARP_TEST_PIPELINES"));
+    let Some(_) = crate::host::host() else { return };
+    crate::shader_replace::open().unwrap();
+    let wanted = std::env::var("LARP_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120usize);
+    let drawn = read_keys(&dir.join(DRAWN_FILE));
+    let list = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+    let mesh: Vec<_> = list.iter().filter(|r| r.shaders.iter().any(|(s, _)| *s == "mesh") && drawn.contains(&r.key())).collect();
+    let picked: Vec<_> = mesh.iter().step_by((mesh.len() / wanted).max(1)).collect();
+    let needed: HashSet<&str> = picked.iter().flat_map(|r| r.shaders.iter().map(|(_, h)| h.as_str())).collect();
+    let file = std::fs::File::open(dir.join(SHADERS_FILE)).unwrap();
+    let mut shaders = parse_shaders(BufReader::with_capacity(IO_BUFFER, file), Some(&needed)).unwrap().0;
+    struct Work(Vec<(Vec<Arc<Shader>>, Arc<GraphicsState>)>);
+    // SAFETY: the states' pointers go to names they own; the threads only read them.
+    unsafe impl Sync for Work {}
+    impl Work {
+        fn get(&self, i: usize) -> Option<&(Vec<Arc<Shader>>, Arc<GraphicsState>)> {
+            self.0.get(i)
+        }
+    }
+    let work = Work(picked.iter().filter_map(|r| {
+        let stages: Option<Vec<_>> = r.shaders.iter().map(|(stage, hash)| Some(shaders.get_mut(hash)?.resolve(stage))).collect();
+        Some((stages?, r.graphics()?))
+    }).collect());
+    // `LARP_TEST_ONLY`: the ones whose names have this in them.
+    let only = std::env::var("LARP_TEST_ONLY").ok();
+    // `LARP_TEST_PART=from,step`: one thread over a part of them (a driver that dies takes the
+    // process with it: the rest goes on in another).
+    let part: Option<(usize, usize)> = std::env::var("LARP_TEST_PART").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    });
+    let (from, step) = part.unwrap_or((0, 1));
+    let next = std::sync::atomic::AtomicUsize::new(from);
+    // made, batches as before, batches with stores, one by one
+    let made = Mutex::new([0usize; 4]);
+    std::thread::scope(|s| for _ in 0..if part.is_some() { 1 } else { 8 } {
+        std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, || while let Some((at, (stages, graphics))) = Some(next.fetch_add(step, std::sync::atomic::Ordering::Relaxed)).and_then(|i| Some((i, work.get(i)?))) {
+            let name = format!("{stages:?}");
+            if only.as_ref().is_some_and(|o| !name.contains(o.as_str())) { continue }
+            eprintln!("start {at} {name}");
+            let p = super::host::HostPipeline::new(stages, Some(graphics), false);
+            eprintln!("done {name}");
+            let Some(p) = p else { continue };
+            let Some(emu) = &p.mesh_emu else { continue };
+            let mut made = made.lock().unwrap();
+            made[0] += 1;
+            made[if emu.batch_safe { 1 } else if emu.pixel_stores { 2 } else { 3 }] += 1;
+            if !emu.batch_safe { eprintln!("{} {name}", if emu.pixel_stores { "stores" } else { "single" }); }
+        }).unwrap();
+    });
+    let made = made.into_inner().unwrap();
+    eprintln!("{} mesh pipelines drawn, {} tried; [made, in batches, with stores, one by one]: {made:?}", mesh.len(), work.0.len());
+    assert!(crate::host::host().unwrap().log_messages().is_none(), "D3D12 debug messages");
 }

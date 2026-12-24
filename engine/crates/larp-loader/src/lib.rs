@@ -25,6 +25,9 @@ pub mod callhook;
 mod console_insn;
 mod crash;
 mod parachute_guard;
+mod script_guard;
+mod kind_lookup_guard;
+mod script_report;
 mod detour;
 pub mod ps5_rumble;
 pub mod sun;
@@ -48,8 +51,11 @@ pub use crash::{
     report_unhandled_crashes, PsoContext, PsoPhase, PsoKind, PsoStage, with_pso_context,
 };
 pub use parachute_guard::enable_parachute_guard;
+pub use kind_lookup_guard::enable_kind_lookup_guard;
+pub use script_guard::{enable_script_guard, script_guard_notice};
+pub use script_report::report_script_faults;
 pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use detour::{DetourError, call_site, call_stub, detour, jump_stub, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};

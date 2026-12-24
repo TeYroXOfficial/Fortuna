@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use larp_game::hooks::{Function, HeapEvents, ViewItems};
+use larp_game::hooks::{Function, HeapEvents, RecordPool, ViewItems};
 use larp_hle::heapfeed::{self, Event};
 
 /// The build's table and the image's base, set before the first detour is
@@ -343,7 +343,8 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
+         material setter ran {}, waiting for a setter of the bound material {}; records asked for with the record \
+         pool full {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -352,6 +353,7 @@ fn print_seen() {
         n(ASYNC_KICK_ALLOCATED),
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
+        crate::record_room::refused(),
     );
 }
 
@@ -1205,6 +1207,24 @@ extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a
     result
 }
 
+/// Where the record a rebuild answered with (`result`) was written, in the
+/// pool of `bytes` bytes at `records`. `None` for the title's record for
+/// "none" (index `none`): the pool was full and the caller's bytes went to
+/// `record_room`'s scratch, so nothing in the heap changed.
+fn record_address(r: &RecordPool, result: u64, none: u32, records: usize, stride: usize, bytes: usize) -> Option<usize> {
+    let index = result & r.index_mask;
+    if index == u64::from(none) & r.index_mask || records == 0 || stride < r.record {
+        return None;
+    }
+    let offset = (index as usize).checked_mul(stride)?;
+    if offset.checked_add(r.record)? > bytes {
+        return None;
+    }
+    let address = records.checked_add(offset)?;
+    address.checked_add(r.record)?;
+    Some(address)
+}
+
 /// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
 /// record is read at entry; then the function, and the record it wrote, by
 /// the index it returns (passed back).
@@ -1222,16 +1242,18 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
     let writes = set != 0 && unsafe { load::<i64>(set + r.rebuild_at) } < 0;
     let result = original(set);
     if writes {
-        // SAFETY: the title's global, the pool's descriptor (read only when
-        // not 0): its records' base and stride.
+        // SAFETY: the title's globals, the pool's descriptor (read only when
+        // not 0): its records' base and stride. The pool's size and the index
+        // for "none" are set before the first rebuild.
         unsafe {
             let pool: usize = global(image + r.pool);
             if pool != 0 {
                 let records: usize = load(pool + r.records_at);
                 let stride = load::<u32>(pool + r.stride_at) as usize;
-                let index = (result & r.index_mask) as usize;
-                if records != 0 {
-                    heapfeed::written(records + index * stride, r.record, Event::RecordPool);
+                let bytes = global::<u32>(image + r.bytes) as usize;
+                let none = global::<u32>(image + r.none);
+                if let Some(address) = record_address(r, result, none, records, stride, bytes) {
+                    heapfeed::written(address, r.record, Event::RecordPool);
                 }
             }
         }
@@ -1611,7 +1633,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{push_card_range, CARD_RANGES};
+    use super::{push_card_range, record_address, CARD_RANGES};
 
     const INPUTS: [(usize, usize); 5] = [
         (0x1000, 0x100),
@@ -1689,5 +1711,19 @@ mod tests {
         println!(
             "card-range scratch A/B ({FRAMES} flips): fresh Vec = {fresh_ms:.2} ms; reused Vec = {reused_ms:.2} ms"
         );
+    }
+
+    #[test]
+    fn a_rebuilt_record_is_told_where_it_lies_in_the_pool_and_never_for_none() {
+        let r = larp_game::hooks::hooks(larp_game::KNOWN_BUILDS[0].blake3).unwrap().heap_events.unwrap().record_pool;
+        let at = |result, bytes| record_address(&r, result, 77, 0x1000, 48, bytes);
+        assert_eq!(at(19_999, 960_000), Some(0x1000 + 959_952));
+        assert_eq!(at(20_000, 960_000), None);
+        // The bits above the index are not the index.
+        assert_eq!(at(0x8000_0000 | 39_999, 1_920_000), Some(0x1000 + 1_919_952));
+        assert_eq!(at(40_000, 1_920_000), None);
+        assert_eq!(at(0x8000_0000 | 77, 1_920_000), None, "the record for none");
+        assert_eq!(record_address(&r, 1, 77, 0, 48, 960_000), None, "no pool yet");
+        assert_eq!(record_address(&r, 1, 77, usize::MAX - 60, 48, 960_000), None);
     }
 }

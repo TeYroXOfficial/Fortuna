@@ -894,7 +894,7 @@ fn try_layout(
         }
         total
     };
-    let mut isolated = 0usize;
+    let mut tiled_conflicts = Vec::new();
     for i in 0..ones.len() {
         for j in (i + 1)..ones.len() {
             if !shares[i][j] {
@@ -910,19 +910,20 @@ fn try_layout(
             if !conflict {
                 continue;
             }
-            shares[i][j] = false;
-            shares[j][i] = false;
             if tiled {
-                // Detach the smaller partner from the shared page indices.
-                // Later comparisons use spans, so we can clear its pages once here.
-                let smaller = if a.size <= b.size { i } else { j };
-                if !pages_of[smaller].is_empty() {
-                    pages_of[smaller].clear();
-                    isolated += 1;
-                }
+                tiled_conflicts.push((i, j));
+            } else {
+                shares[i][j] = false;
+                shares[j][i] = false;
             }
         }
     }
+    let isolated = if tiled && !tiled_conflicts.is_empty() {
+        let sizes: Vec<u64> = ones.iter().map(|o| o.size).collect();
+        isolate_tiled_conflicts(&sizes, &mut tiled_conflicts, &mut pages_of, &mut shares)
+    } else {
+        0
+    };
     if isolated != 0 {
         tracing::info!(isolated, "alias pool: separated partially overlapping HDR textures in the tiled heap");
     }
@@ -949,7 +950,7 @@ fn try_layout(
     };
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
-    let (offsets, placed) = if tiled {
+    let (offsets, heap_of, placed, heap_kinds) = if tiled {
         // Tiles (module comment, "Tiled"): what cannot be reserved (depth
         // and stencil, which the host refuses in tiles; a 3D texture under
         // the third tier) is placed whole in the same heap
@@ -969,58 +970,40 @@ fn try_layout(
             tile_maps[i] = map.map(Into::into);
         }
         placed.push((0, top * PAGE as u64, usize::MAX));
-        (offsets, vec![placed])
-    } else if limit_overlap {
-        // Largest first, each at the lowest offset (0, or the end of one
-        // placed) where everything placed that it would overlap shares a page
-        // with it, by no more than the common-byte limit above.
-        let allow = |i: usize, j: usize| -> u64 {
-            let (a, b) = (&ones[i], &ones[j]);
-            let common = common[i][j];
-            if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
-                return 0;
-            }
-            allowed_overlap(common, a.bytes, a.size, b.bytes, b.size)
-        };
-        let mut order: Vec<usize> = (0..ones.len()).collect();
-        order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-        let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-        let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-        let mut offsets = vec![0u64; ones.len()];
-        for &i in &order {
-            let one = &ones[i];
-            let there = &mut placed[one.heap];
-            let at = ends[one.heap]
-                .iter()
-                .map(|&end| end.next_multiple_of(one.alignment))
-                .find(|&at| {
-                    there.iter().all(|&(from, to, j)| {
-                        to <= at
-                            || from >= at + one.size
-                            || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
-                    })
-                })
-                .unwrap_or(0);
-            offsets[i] = at;
-            there.push((at, at + one.size, i));
-            let end = at + one.size;
-            let ends = &mut ends[one.heap];
-            if let Err(spot) = ends.binary_search(&end) {
-                ends.insert(spot, end);
+        (offsets, vec![0; ones.len()], vec![placed], vec![0])
+    } else {
+        let items: Vec<PlacedItem> = ones
+            .iter()
+            .map(|o| PlacedItem { size: o.size, alignment: o.alignment, kind: o.heap, address: o.address })
+            .collect();
+        let max_heap_bytes = alias_heap_max_bytes();
+        if limit_overlap {
+            // Largest first, each at the lowest offset where everything placed
+            // that it would overlap shares a page with it, by no more than the
+            // common-byte limit above.
+            let allow = |i: usize, j: usize| -> u64 {
+                let (a, b) = (&ones[i], &ones[j]);
+                let common = common[i][j];
+                if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
+                    return 0;
+                }
+                allowed_overlap(common, a.bytes, a.size, b.bytes, b.size)
+            };
+            pack_placed(&items, heaps_n, max_heap_bytes, |i, j, ov| shares[i][j] && ov <= allow(i, j))
+        } else {
+            pack_placed(&items, heaps_n, max_heap_bytes, |i, j, _| shares[i][j])
+        }
+    };
+    let heap_flag = |k: usize| -> D3D12_HEAP_FLAGS {
+        if one_heap {
+            D3D12_HEAP_FLAG_NONE
+        } else {
+            match k {
+                0 => D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+                1 => D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                _ => D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
             }
         }
-        (offsets, placed)
-    } else {
-        let packed: Vec<Packed> = ones
-            .iter()
-            .map(|o| Packed { size: o.size, alignment: o.alignment, heap: o.heap, address: o.address })
-            .collect();
-        pack(&packed, &shares, heaps_n)
-    };
-    let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
-        [D3D12_HEAP_FLAG_NONE; 3]
-    } else {
-        [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
     let heap_size = |there: &[(u64, u64, usize)]| {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
@@ -1045,11 +1028,11 @@ fn try_layout(
             SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
-            Flags: flags[n],
+            Flags: heap_flag(heap_kinds[n]),
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        // SAFETY: plain creation. (Out of memory, the rescue takes only `crate::heaps`' locks.)
+        let made = crate::rescue::once_more("the alias pool's heap", || unsafe { host.device.CreateHeap(&desc, &mut heap) });
         let Some(heap) = made.as_ref().ok().and(heap) else {
             tracing::warn!(
                 error = ?made.err(),
@@ -1104,7 +1087,7 @@ fn try_layout(
         .iter()
         .zip(tile_maps)
         .enumerate()
-        .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
+        .map(|(i, (o, tiles))| (o.address, Place { heap: heap_of[i], offset: offsets[i], desc: o.desc, tiles }))
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
@@ -1228,7 +1211,173 @@ fn tile_layout(
     (offsets, maps, on.len() as u64)
 }
 
+/// Default upper bound for each placed alias-pool heap (512 MiB). Prevents
+/// monolithic multi-GiB `CreateHeap` calls from silently spilling into system
+/// RAM under WDDM physical VRAM fragmentation.
+const DEFAULT_PLACED_HEAP_MAX_BYTES: u64 = 512 << 20;
+
+fn parse_heap_max_bytes(raw: Option<&str>) -> u64 {
+    match raw {
+        None => DEFAULT_PLACED_HEAP_MAX_BYTES,
+        Some(s) => {
+            let s = s.trim();
+            if s == "0" {
+                0
+            } else if let Ok(mb) = s.parse::<u64>()
+                && mb > 0
+            {
+                mb.saturating_mul(1 << 20).max(PAGE as u64)
+            } else {
+                DEFAULT_PLACED_HEAP_MAX_BYTES
+            }
+        }
+    }
+}
+
+/// Upper bound on each placed alias-pool heap's aligned size
+/// (`LARP_ALIAS_HEAP_MAX_MB`: default `512`; `0` disables splitting).
+fn alias_heap_max_bytes() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let bytes = parse_heap_max_bytes(std::env::var("LARP_ALIAS_HEAP_MAX_MB").ok().as_deref());
+        tracing::info!(
+            max_mb = bytes >> 20,
+            "alias pool: max placed heap size (LARP_ALIAS_HEAP_MAX_MB; 0 disables splitting)"
+        );
+        bytes
+    })
+}
+
+/// A member as [`pack_placed`] lays it out.
+struct PlacedItem {
+    size: u64,
+    alignment: u64,
+    kind: usize,
+    address: usize,
+}
+
+/// Packs placed members into one or more heaps per kind, capping each heap's
+/// aligned size to `max_heap_bytes` when non-zero (unless a single member itself
+/// exceeds `max_heap_bytes`, in which case it gets a heap of its own that still
+/// accepts zero-growth aliasing partners).
+/// Returns `(offsets, heap_of, placed, heap_kinds)`.
+fn pack_placed<F>(
+    items: &[PlacedItem],
+    kinds_n: usize,
+    max_heap_bytes: u64,
+    can_overlap: F,
+) -> (Vec<u64>, Vec<usize>, Vec<Vec<(u64, u64, usize)>>, Vec<usize>)
+where
+    F: Fn(usize, usize, u64) -> bool,
+{
+    let mut order: Vec<usize> = (0..items.len()).filter(|&i| items[i].size > 0).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].address));
+    let mut offsets = vec![0u64; items.len()];
+    let mut heap_of = vec![0usize; items.len()];
+
+    if max_heap_bytes == 0 {
+        let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); kinds_n];
+        let mut ends: Vec<Vec<u64>> = vec![vec![0]; kinds_n];
+        let heap_kinds: Vec<usize> = (0..kinds_n).collect();
+        for (i, item) in items.iter().enumerate() {
+            heap_of[i] = item.kind;
+        }
+        for &i in &order {
+            let item = &items[i];
+            let align = item.alignment.max(1);
+            let h = item.kind;
+            let there = &mut placed[h];
+            let at = ends[h]
+                .iter()
+                .map(|&end| end.next_multiple_of(align))
+                .find(|&at| {
+                    let end_at = at + item.size;
+                    there.iter().all(|&(from, to, j)| {
+                        to <= at || from >= end_at || can_overlap(i, j, to.min(end_at) - from.max(at))
+                    })
+                })
+                .unwrap_or(0);
+            offsets[i] = at;
+            heap_of[i] = h;
+            let end_at = at + item.size;
+            there.push((at, end_at, i));
+            let ends = &mut ends[h];
+            if let Err(spot) = ends.binary_search(&end_at) {
+                ends.insert(spot, end_at);
+            }
+        }
+        return (offsets, heap_of, placed, heap_kinds);
+    }
+
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = Vec::new();
+    let mut ends: Vec<Vec<u64>> = Vec::new();
+    let mut heap_kinds: Vec<usize> = Vec::new();
+    let mut heap_tops: Vec<u64> = Vec::new();
+    let mut heap_aligns: Vec<u64> = Vec::new();
+
+    for &i in &order {
+        let item = &items[i];
+        let align = item.alignment.max(1);
+        let mut best: Option<(u64, usize, u64)> = None;
+        for h in 0..placed.len() {
+            if heap_kinds[h] != item.kind {
+                continue;
+            }
+            for &end in &ends[h] {
+                let at = end.next_multiple_of(align);
+                let end_at = at + item.size;
+                let new_top = heap_tops[h].max(end_at);
+                let new_align = heap_aligns[h].max(align);
+                let within_cap = new_top.next_multiple_of(new_align) <= max_heap_bytes
+                    || (end_at <= heap_tops[h] && new_align <= heap_aligns[h]);
+                if !within_cap {
+                    // `ends[h]` is ascending and `new_align` is constant for `(h, item)`,
+                    // so no later offset in this heap can satisfy the cap.
+                    break;
+                }
+                let ok = placed[h].iter().all(|&(from, to, j)| {
+                    to <= at || from >= end_at || can_overlap(i, j, to.min(end_at) - from.max(at))
+                });
+                if ok {
+                    let growth = new_top.saturating_sub(heap_tops[h]);
+                    if best.is_none_or(|(bg, _, _)| growth < bg) {
+                        best = Some((growth, h, at));
+                    }
+                    // Lowest valid offset in heap `h`; later offsets cannot yield less growth.
+                    break;
+                }
+            }
+            if matches!(best, Some((0, _, _))) {
+                break;
+            }
+        }
+        let (h, at) = if let Some((_, h, at)) = best {
+            (h, at)
+        } else {
+            let h = placed.len();
+            placed.push(Vec::new());
+            ends.push(vec![0]);
+            heap_kinds.push(item.kind);
+            heap_tops.push(0);
+            heap_aligns.push(PAGE as u64);
+            (h, 0)
+        };
+        offsets[i] = at;
+        heap_of[i] = h;
+        let end_at = at + item.size;
+        placed[h].push((at, end_at, i));
+        heap_tops[h] = heap_tops[h].max(end_at);
+        heap_aligns[h] = heap_aligns[h].max(align);
+        let ends = &mut ends[h];
+        if let Err(spot) = ends.binary_search(&end_at) {
+            ends.insert(spot, end_at);
+        }
+    }
+    (offsets, heap_of, placed, heap_kinds)
+}
+
 /// A member (or its tiles of its own) as [`pack`] lays it out.
+#[cfg(test)]
 struct Packed {
     size: u64,
     alignment: u64,
@@ -1240,28 +1389,13 @@ struct Packed {
 /// to, member): largest first, each at the lowest offset (0, or the end of
 /// one placed) where everything placed that it would overlap shares a page
 /// with it (`shares`). Those of no bytes are left at 0, in no heap.
+#[cfg(test)]
 fn pack(ones: &[Packed], shares: &[Vec<bool>], heaps_n: usize) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
-    let mut order: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].size > 0).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
+    let items: Vec<PlacedItem> = ones
+        .iter()
+        .map(|o| PlacedItem { size: o.size, alignment: o.alignment, kind: o.heap, address: o.address })
+        .collect();
+    let (offsets, _, placed, _) = pack_placed(&items, heaps_n, 0, |i, j, _| shares[i][j]);
     (offsets, placed)
 }
 
@@ -1418,6 +1552,37 @@ fn incompatible_tiled_2d_pair(
             )
     };
     is_hdr_float_rw(a) && is_hdr_float_rw(b) && (bytes_a != bytes_b || common() < bytes_a)
+}
+
+/// Resolves incompatible tiled HDR pairs by detaching the smaller partner
+/// from shared guest pages. Processing conflicts in descending order of the
+/// smaller member's size and skipping already-detached members avoids
+/// cascading detachments onto compatible smaller textures, while clearing
+/// the detached member's row/column in `shares` keeps `shares` consistent
+/// with `pages_of`.
+fn isolate_tiled_conflicts(
+    sizes: &[u64],
+    conflicts: &mut [(usize, usize)],
+    pages_of: &mut [Vec<[usize; 2]>],
+    shares: &mut [Vec<bool>],
+) -> usize {
+    conflicts.sort_by_key(|&(i, j)| (std::cmp::Reverse(sizes[i].min(sizes[j])), i, j));
+    let mut isolated = 0usize;
+    for &(i, j) in conflicts.iter() {
+        if pages_of[i].is_empty() || pages_of[j].is_empty() {
+            shares[i][j] = false;
+            shares[j][i] = false;
+            continue;
+        }
+        let smaller = if sizes[i] <= sizes[j] { i } else { j };
+        pages_of[smaller].clear();
+        for k in 0..shares.len() {
+            shares[smaller][k] = false;
+            shares[k][smaller] = false;
+        }
+        isolated += 1;
+    }
+    isolated
 }
 
 /// Maximum host byte overlap allowed between two alias-pool members that share `common`
@@ -1653,7 +1818,7 @@ mod reset_tests {
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, tile_layout, PAGE};
+    use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, isolate_tiled_conflicts, tile_layout, PAGE};
 
     #[test]
     fn shoreline_float_views_cannot_share_a_partial_allocation() {
@@ -1738,6 +1903,38 @@ mod overlap_tests {
         assert_eq!(b.len(), 2);
         assert!(b.iter().all(|t| !a.contains(t)), "incompatible pair must not share tiles: {a:?} vs {b:?}");
         assert_eq!(top, 6);
+    }
+
+    #[test]
+    fn isolate_tiled_conflicts_prevents_cascading_detachments_and_clears_shares() {
+        // B (index 0, 8 MiB) conflicts with C (index 1, 4 MiB) and with A (index 2, 16 MiB).
+        // C also shares pages compatibly with D (index 3, 4 MiB).
+        // Raw address order lists (0, 1) before (0, 2); descending smaller-size order must
+        // resolve (0, 2) first, detaching B once without cascading onto C.
+        let sizes = [8 << 20, 4 << 20, 16 << 20, 4 << 20];
+        let mut conflicts = [(0, 1), (0, 2)];
+        let mut pages_of = vec![
+            vec![[0, 0], [0, 1]],
+            vec![[0, 0]],
+            vec![[0, 0], [0, 1], [0, 2], [0, 3]],
+            vec![[0, 0]],
+        ];
+        let mut shares = vec![vec![false; 4]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                shares[i][j] = i != j;
+            }
+        }
+        let isolated = isolate_tiled_conflicts(&sizes, &mut conflicts, &mut pages_of, &mut shares);
+        assert_eq!(isolated, 1);
+        assert!(pages_of[0].is_empty(), "intermediate texture B should be detached");
+        assert!(!pages_of[1].is_empty(), "smaller texture C must not be detached by B");
+        assert!(!pages_of[2].is_empty(), "largest texture A remains shared");
+        assert!(!pages_of[3].is_empty(), "compatible texture D remains shared");
+        for k in 0..4 {
+            assert!(!shares[0][k] && !shares[k][0], "detached B row/col must be cleared");
+        }
+        assert!(shares[1][3] && shares[3][1], "compatible C/D pair stays shared");
     }
 
     #[test]
@@ -1889,5 +2086,202 @@ mod tiled_layout_tests {
         assert_eq!(reserved_desc(&texture).Alignment, 0);
         let buffer = buffer_desc(1 << 16);
         assert_eq!(reserved_desc(&buffer).Layout, buffer.Layout);
+    }
+}
+
+#[cfg(test)]
+mod split_heap_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn parse_heap_max_bytes_handles_defaults_zero_valid_and_invalid() {
+        assert_eq!(parse_heap_max_bytes(None), 512 * MIB);
+        assert_eq!(parse_heap_max_bytes(Some("0")), 0);
+        assert_eq!(parse_heap_max_bytes(Some(" 0 ")), 0);
+        assert_eq!(parse_heap_max_bytes(Some("256")), 256 * MIB);
+        assert_eq!(parse_heap_max_bytes(Some(" 1024 ")), 1024 * MIB);
+        assert_eq!(parse_heap_max_bytes(Some("")), 512 * MIB);
+        assert_eq!(parse_heap_max_bytes(Some("abc")), 512 * MIB);
+        assert_eq!(parse_heap_max_bytes(Some("-12")), 512 * MIB);
+    }
+
+    #[test]
+    fn disjoint_members_split_across_capped_heaps() {
+        let cap = 512 * MIB;
+        let items: Vec<PlacedItem> = (0..5)
+            .map(|i| PlacedItem { size: 200 * MIB, alignment: PAGE as u64, kind: 0, address: i })
+            .collect();
+        let (_offsets, heap_of, placed, heap_kinds) = pack_placed(&items, 1, cap, |_, _, _| false);
+        assert_eq!(placed.len(), 3);
+        assert_eq!(heap_kinds, vec![0, 0, 0]);
+        for (h, there) in placed.iter().enumerate() {
+            let top = there.iter().map(|p| p.1).max().unwrap_or(0).next_multiple_of(PAGE as u64);
+            assert!(top <= cap, "heap {h} exceeded cap: {top} > {cap}");
+        }
+        assert_eq!(heap_of.iter().copied().collect::<std::collections::HashSet<_>>().len(), 3);
+    }
+
+    #[test]
+    fn sharing_partners_colocate_with_zero_growth() {
+        let cap = 512 * MIB;
+        let items = vec![
+            PlacedItem { size: 300 * MIB, alignment: PAGE as u64, kind: 0, address: 0 },
+            PlacedItem { size: 300 * MIB, alignment: PAGE as u64, kind: 0, address: 1 },
+            PlacedItem { size: 250 * MIB, alignment: PAGE as u64, kind: 0, address: 2 },
+        ];
+        // 0 shares with 2; 1 is disjoint from both.
+        let (_offsets, heap_of, placed, _) =
+            pack_placed(&items, 1, cap, |i, j, _| (i == 0 && j == 2) || (i == 2 && j == 0));
+        assert_eq!(placed.len(), 2);
+        assert_eq!(heap_of[0], heap_of[2], "sharing partner must reuse existing heap with zero growth");
+        assert_ne!(heap_of[0], heap_of[1]);
+    }
+
+    #[test]
+    fn oversized_member_gets_own_heap_and_accepts_zero_growth_partner() {
+        let cap = 512 * MIB;
+        let items = vec![
+            PlacedItem { size: 700 * MIB, alignment: PAGE as u64, kind: 0, address: 0 },
+            PlacedItem { size: 200 * MIB, alignment: PAGE as u64, kind: 0, address: 1 },
+            PlacedItem { size: 200 * MIB, alignment: PAGE as u64, kind: 0, address: 2 },
+        ];
+        // Member 0 exceeds cap; 1 shares with 0 (zero growth); 2 shares with none.
+        let (offsets, heap_of, placed, _) =
+            pack_placed(&items, 1, cap, |i, j, _| (i == 0 && j == 1) || (i == 1 && j == 0));
+        assert_eq!(placed.len(), 2);
+        assert_eq!(heap_of[0], heap_of[1]);
+        assert_eq!(offsets[1], 0);
+        assert_ne!(heap_of[2], heap_of[0]);
+    }
+
+    #[test]
+    fn tier1_kinds_never_mix_across_split_heaps() {
+        let cap = 512 * MIB;
+        let items = vec![
+            PlacedItem { size: 300 * MIB, alignment: PAGE as u64, kind: 0, address: 0 },
+            PlacedItem { size: 300 * MIB, alignment: PAGE as u64, kind: 0, address: 1 },
+            PlacedItem { size: 200 * MIB, alignment: PAGE as u64, kind: 1, address: 2 },
+            PlacedItem { size: 200 * MIB, alignment: PAGE as u64, kind: 2, address: 3 },
+        ];
+        let (_offsets, heap_of, placed, heap_kinds) = pack_placed(&items, 3, cap, |_, _, _| false);
+        assert_eq!(placed.len(), 4);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(heap_kinds[heap_of[i]], item.kind);
+        }
+        for (h, there) in placed.iter().enumerate() {
+            for &(_, _, j) in there {
+                assert_eq!(items[j].kind, heap_kinds[h]);
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_byte_limit_is_enforced_inside_each_sub_heap() {
+        let cap = 512 * MIB;
+        let items = vec![
+            PlacedItem { size: 300 * MIB, alignment: PAGE as u64, kind: 0, address: 0 },
+            PlacedItem { size: 300 * MIB, alignment: PAGE as u64, kind: 0, address: 1 },
+        ];
+        // Candidate `at = 0` overlaps 300 MiB (> 100 MiB limit), and `at = 300 MiB`
+        // would reach 600 MiB (> 512 MiB cap), so item 1 must spill to a second heap.
+        let (offsets, heap_of, placed, _) = pack_placed(&items, 1, cap, |_, _, ov| ov <= 100 * MIB);
+        assert_eq!(placed.len(), 2);
+        assert_eq!(heap_of, vec![0, 1]);
+        assert_eq!(offsets, vec![0, 0]);
+
+        // Sort order places item 0 (300 MiB), then item 1 (200 MiB, shares wholly with 0 -> ends=[0, 200, 300]),
+        // then item 2 (190 MiB, may overlap 0 by <= 100 MiB and is disjoint from 1).
+        // `at = 0` is rejected; `at = 200 MiB` overlaps 0 by 100 MiB and fits inside 512 MiB.
+        let items3 = vec![
+            PlacedItem { size: 300 * MIB, alignment: PAGE as u64, kind: 0, address: 0 },
+            PlacedItem { size: 200 * MIB, alignment: PAGE as u64, kind: 0, address: 1 },
+            PlacedItem { size: 190 * MIB, alignment: PAGE as u64, kind: 0, address: 2 },
+        ];
+        let (offsets3, heap_of3, placed3, _) = pack_placed(&items3, 1, cap, |i, j, ov| {
+            // Item 1 (200 MiB) shares wholly with item 0; item 2 (190 MiB) may overlap
+            // item 0 by at most 100 MiB and does not share with item 1.
+            let pair = (i.min(j), i.max(j));
+            match pair {
+                (0, 1) => true,
+                (0, 2) => ov <= 100 * MIB,
+                _ => false,
+            }
+        });
+        assert_eq!(placed3.len(), 1);
+        assert_eq!(heap_of3, vec![0, 0, 0]);
+        assert_eq!(offsets3, vec![0, 0, 200 * MIB]);
+    }
+
+    #[test]
+    fn random_split_pools_respect_bounds_alignment_and_disjointness() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let p = PAGE as u64;
+        for _ in 0..100 {
+            let n = 1 + rnd(40) as usize;
+            let cap = (4 + rnd(20)) * p;
+            let kinds_n = if rnd(2) == 0 { 1 } else { 3 };
+            let mut items = Vec::with_capacity(n);
+            for i in 0..n {
+                let sz = rnd(8) * p;
+                let align = p << rnd(3); // 64 KiB, 128 KiB, 256 KiB
+                let kind = rnd(kinds_n as u64) as usize;
+                items.push(PlacedItem { size: sz, alignment: align, kind, address: i });
+            }
+            let mut shares = vec![vec![false; n]; n];
+            for i in 0..n {
+                for j in i + 1..n {
+                    if rnd(5) == 0 {
+                        shares[i][j] = true;
+                        shares[j][i] = true;
+                    }
+                }
+            }
+            let (offsets, heap_of, placed, heap_kinds) =
+                pack_placed(&items, kinds_n, cap, |i, j, _| shares[i][j]);
+            for i in 0..n {
+                if items[i].size == 0 {
+                    continue;
+                }
+                let h = heap_of[i];
+                assert!(h < placed.len());
+                assert_eq!(heap_kinds[h], items[i].kind);
+                assert_eq!(offsets[i] % items[i].alignment, 0);
+            }
+            for there in &placed {
+                let mut has_oversized = false;
+                let mut top = 0u64;
+                let mut max_align = p;
+                for a in 0..there.len() {
+                    let (fa, ta, ia) = there[a];
+                    top = top.max(ta);
+                    max_align = max_align.max(items[ia].alignment);
+                    if items[ia].size.next_multiple_of(items[ia].alignment.max(p)) > cap {
+                        has_oversized = true;
+                    }
+                    for b in a + 1..there.len() {
+                        let (fb, tb, ib) = there[b];
+                        if fb < ta && fa < tb {
+                            assert!(shares[ia][ib], "disjoint members {ia} and {ib} overlapped in sub-heap");
+                        }
+                    }
+                }
+                if !has_oversized {
+                    assert!(
+                        top.next_multiple_of(max_align) <= cap,
+                        "sub-heap without oversized member exceeded cap: {} > {}",
+                        top.next_multiple_of(max_align),
+                        cap
+                    );
+                }
+            }
+        }
     }
 }

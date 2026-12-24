@@ -23,8 +23,9 @@
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
 //! back at once: nothing on a queue maps it. A mapped chunk idle for [`idle_timeout_us`] is
-//! unmapped: a structure freed and another built in its place a frame later costs no queue
-//! operation.
+//! unmapped at the next look ([`look_us`]) if the card is short of room ([`ROOM`]): a structure
+//! freed and another built in its place later costs no queue operation (after jaxe
+//! v2026.12.23.3, GPL-3.0-or-later).
 //!
 //! Acceleration structures (the ray-tracing specification, "Acceleration structure memory
 //! restrictions"): "if a tile is ever mapped into an ASB and a non-ASB simultaneously ... this
@@ -101,6 +102,37 @@ fn idle_timeout_us() -> u64 {
         over
     })
 }
+
+/// The card's room under the layer's target (`crate::cardmem::room`) from which idle chunks
+/// stay mapped: the title comes back to the same memory and finds it there.
+const ROOM: u64 = 2 << 30;
+
+/// Whether idle chunks stay mapped with `room` bytes of the card free (`None`: not known) and
+/// chunks timing out after `timeout`, which is the short one under pressure.
+fn keeps_idle(room: Option<u64>, timeout: u64) -> bool {
+    timeout == NORMAL_IDLE_US && room.is_some_and(|r| r >= ROOM)
+}
+
+/// `LARP_KEEP_IDLE_TILES=0`: idle chunks are unmapped whatever the card's room.
+fn may_keep_idle() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_KEEP_IDLE_TILES").map_or(true, |v| v.trim() != "0"));
+    *ON
+}
+
+/// Time between two looks for idle chunks, which are then unmapped together: a submission that
+/// maps or unmaps anything holds the graphics queue up, however little it is (jaxe measured
+/// 0.23 to 0.31 ms for one tile on an RX 9070 XT), and an unmapping waits for every compute
+/// flight besides.
+fn look_us(timeout: u64) -> u64 {
+    timeout / 2
+}
+
+/// When [`send`] looks for idle chunks next, in `crate::host::now_us`'s microseconds.
+static LOOK_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Submissions that mapped or unmapped anything since the start.
+static SENDS: AtomicU64 = AtomicU64::new(0);
 
 /// Last idle start eligible this submission. Sample pressure only once
 /// the oldest chunk could expire, before taking the registry lock.
@@ -519,10 +551,23 @@ pub(crate) fn send(host: &crate::host::Host) {
     let now = crate::host::now_us();
     #[cfg(all(test, windows))]
     let now = if urgent { now } else { idle_test::NOW.take().unwrap_or(now) };
-    let cutoff = idle_cutoff(now, oldest, idle_timeout_us);
+    let mut timeout = NORMAL_IDLE_US;
+    let look = now >= LOOK_AT.load(Ordering::Relaxed);
+    let cutoff = look
+        .then(|| {
+            idle_cutoff(now, oldest, || {
+                timeout = idle_timeout_us();
+                timeout
+            })
+        })
+        .flatten();
     if !urgent && cutoff.is_none() {
         return;
     }
+    if cutoff.is_some() {
+        LOOK_AT.store(now + look_us(timeout), Ordering::Relaxed);
+    }
+    let keep = cutoff.is_some() && may_keep_idle() && keeps_idle(crate::cardmem::room().1, timeout);
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -550,7 +595,16 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        while let Some(&(at, id, c)) = idle.front() {
+        if keep {
+            // They stay; only the notes of chunks used again or gone since are dropped, so
+            // that the list stays as long as there are idle chunks.
+            idle.retain(|&(at, id, c)| {
+                buffers.get(&id).is_some_and(|e| {
+                    !e.dead && e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at))
+                })
+            });
+        }
+        while let Some(&(at, id, c)) = idle.front().filter(|_| !keep) {
             if cutoff.is_none_or(|last| at > last) {
                 break;
             }
@@ -585,6 +639,9 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
+    }
+    if !unmaps.is_empty() || !maps.is_empty() {
+        SENDS.fetch_add(1, Ordering::Relaxed);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -669,6 +726,11 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
             );
         }
     }
+}
+
+/// Submissions that mapped or unmapped tiles since the start, for the memory line.
+pub(crate) fn sends() -> u64 {
+    SENDS.load(Ordering::Relaxed)
 }
 
 /// A class's counts for the ray-tracing report.
@@ -775,6 +837,16 @@ pub(crate) mod idle_test {
 #[cfg(test)]
 mod tests {
     use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for};
+
+    #[test]
+    fn idle_chunks_stay_only_with_room_and_without_pressure() {
+        use super::{NORMAL_IDLE_US, PRESSURE_IDLE_US, ROOM, keeps_idle, look_us};
+        assert!(keeps_idle(Some(ROOM), NORMAL_IDLE_US));
+        assert!(!keeps_idle(Some(ROOM - 1), NORMAL_IDLE_US));
+        assert!(!keeps_idle(None, NORMAL_IDLE_US));
+        assert!(!keeps_idle(Some(ROOM), PRESSURE_IDLE_US));
+        assert!(look_us(PRESSURE_IDLE_US) < look_us(NORMAL_IDLE_US));
+    }
 
     #[test]
     fn sparse_idle_timeout_shortens_under_over_budget_pressure() {

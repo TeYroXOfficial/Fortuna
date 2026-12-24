@@ -265,6 +265,10 @@ pub fn take_frames(on: bool) -> Taken {
         *held = Some(Taking { so_far: Taken::default(), generated_before: generated, busy: Vec::new(), looked: Instant::now() });
     }
     TAKING.store(on, Relaxed);
+    crate::ab::at(on.then_some(0));
+    if let Some(t) = &before {
+        crate::ab::done(&t.so_far.frames_us);
+    }
     before.map_or_else(Taken::default, |t| Taken {
         generated: generated.saturating_sub(t.generated_before),
         busy: t.busy.iter().sum::<f32>() / t.busy.len().max(1) as f32,
@@ -276,6 +280,7 @@ fn take(interval: Duration) {
     let mut held = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(t) = held.as_mut() else { return };
     t.so_far.frames_us.push(interval.as_micros().min(u128::from(u32::MAX)) as u32);
+    crate::ab::at(Some(t.so_far.frames_us.len()));
     if t.looked.elapsed() >= Duration::from_secs(1) {
         t.looked = Instant::now();
         t.busy.extend(crate::overlay::gpu_busy());

@@ -58,6 +58,7 @@ pub struct Report {
     pub card: String,
     pub vram_gb: f32,
     pub ram_gb: f32,
+    pub cpu: String,
     pub threads: u32,
     pub screen: String,
     pub console: String,
@@ -92,6 +93,7 @@ impl Report {
             card: m.card.clone(),
             vram_gb: m.vram_gb,
             ram_gb: m.ram_gb,
+            cpu: m.cpu.clone(),
             threads: m.threads as u32,
             screen: format!("{}x{} {} Hz", m.screen.0, m.screen.1, m.screen.2),
             console: c.console.clone(),
@@ -198,8 +200,14 @@ fn bad(l: &str) -> bool {
     l.contains(" panicked at ") || l.contains(" ERROR ") || (l.contains(" WARN ") && ["device removed", "DEVICE_HUNG", "DEVICE_REMOVED", "0x887A000"].iter().any(|w| l.contains(w)))
 }
 
-/// What a log says of its end: the first panic, else the last grave line.
+/// What a log says of its end: what the card was at when it was lost, the
+/// first panic, else the last grave line.
 fn reason(log: &str) -> String {
+    let stood = log.lines().find_map(|l| l.split_once("THE CARD STOPPED IN IT, in ")?.1.split_once("newest first ")?.1.split_once(']'));
+    if let Some((what, _)) = stood {
+        let what: String = what.trim_start_matches('[').chars().take(260).collect();
+        return format!("0x887A0006 karta stanęła w: {what}");
+    }
     let l = log.lines().find(|l| l.contains(" panicked at ")).or_else(|| log.lines().rfind(|l| bad(l))).unwrap_or("");
     // Without the time at its head.
     let l = if l.starts_with("20") { l.split_once(' ').map_or(l, |x| x.1) } else { l };
@@ -472,6 +480,8 @@ mod tests {
         assert_eq!((fps(t), fps_min(t)), (45.0, 40.0));
         assert_eq!(fps_min("in the world 40.0 fps with 1 ms, slowest second 22.5 fps\nin the world 50.0 fps with 1 ms, slowest second 31.0 fps"), 22.5);
         assert_eq!(reason("2026-12-17T10:08:09Z ERROR b: later"), "ERROR b: later");
+        let lost = "a ERROR larp_gpu::host: list 3 (4 of 5 as they run): THE CARD STOPPED IN IT, in 2 stretches begun and not done (from 7), newest first [\"compute 1=CS_A\", \"x\"], pipelines []\nb ERROR c: later";
+        assert_eq!(reason(lost), "0x887A0006 karta stanęła w: \"compute 1=CS_A\", \"x\"");
         assert_eq!(reason("2026-12-17T10:08:08Z  INFO a: device removed is watched for"), "");
     }
 

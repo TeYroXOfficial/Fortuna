@@ -399,6 +399,26 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, &clamp_source(SPLIT))
 }
 
+#[cfg(test)]
+mod over_tests {
+    use super::*;
+
+    /// The trail map pass and both in-scattering passes.
+    const TRAIL_AND_SCATTERING: [&str; 3] = ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"];
+
+    #[test]
+    fn the_trail_map_and_in_scattering_passes_run_in_parts() {
+        // The trail map pass asks 65,536 groups in x at any size, the
+        // in-scattering pair more than 65,535 above a 2560x1440 render: past
+        // D3D12's limit for one dimension of a dispatch.
+        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "in order for its search");
+        for hash in TRAIL_AND_SCATTERING {
+            assert!(OVER.binary_search(&hash).is_ok(), "{hash}");
+            assert_eq!(bounded(hash), None, "{hash}");
+        }
+    }
+}
+
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;

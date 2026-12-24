@@ -660,10 +660,10 @@ fn committed(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Opt
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a buffer.
-    let r = unsafe {
+    let r = crate::rescue::once_more("a ray tracing buffer", || unsafe {
         host.device
             .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
-    };
+    });
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
@@ -760,8 +760,9 @@ const C_UNPLACED: usize = 45;
 const C_FREED_NEITHER: usize = 46;
 const C_ASIDE: usize = 47;
 /// Builds refused for their scratch ([`title_scratch`]): the description names none, the
-/// address is in no memory the card owns, the range is smaller than the host's need, the host
-/// address is not on 256 bytes.
+/// address is in no memory the card owns, the range is smaller than the host's need (an update
+/// made a full build only later gets the layer's scratch instead), the host address is not on
+/// 256 bytes.
 const C_SCRATCH_NONE: usize = 48;
 const C_SCRATCH_NOT_OWNED: usize = 49;
 const C_SCRATCH_SHORT: usize = 50;
@@ -992,6 +993,58 @@ struct PostBuild {
 unsafe impl Send for PostBuild {}
 // SAFETY: as above.
 unsafe impl Sync for PostBuild {}
+
+const POST_ZERO_BYTES: u64 = 64 * 1024;
+
+/// A query buffer in the card's memory, with an upload of zeros that clears it.
+struct QueryStaging {
+    buffer: ID3D12Resource,
+    zeros: ID3D12Resource,
+}
+
+/// Structures and title slots keep only the mapped results. A separate query
+/// buffer, where the card needs one, lives until the command list's reset.
+/// From Vodka #4910 and #4979 (GPL-3.0-or-later).
+struct PostBuildOutput {
+    mapped: Arc<PostBuild>,
+    staging: Option<QueryStaging>,
+}
+
+impl PostBuildOutput {
+    /// What the queries write and the card's copies read. READBACK memory stays in COPY_DEST.
+    fn gpu(&self) -> &ID3D12Resource {
+        self.staging.as_ref().map_or(&self.mapped.resource, |s| &s.buffer)
+    }
+
+    /// Cleared at every execution, a replay too: a reused heap or the execution
+    /// before can leave a plausible size in a slot no build wrote.
+    fn before(&self, list: &ID3D12GraphicsCommandList, slots: u32) -> D3D12_RESOURCE_BARRIER {
+        let Some(staging) = &self.staging else {
+            return transition(&self.mapped.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        };
+        let bytes = 8 * u64::from(slots.max(1));
+        let mut offset = 0;
+        while offset < bytes {
+            let len = (bytes - offset).min(POST_ZERO_BYTES);
+            // SAFETY: the buffer is promoted from COMMON to COPY_DEST at its first use;
+            // the zeros are permanent and each copy fits the published slots.
+            unsafe { list.CopyBufferRegion(&staging.buffer, offset, &staging.zeros, 0, len) };
+            offset += len;
+        }
+        transition(&staging.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    }
+
+    /// After the query buffer went to COPY_SOURCE. It decays to COMMON when the
+    /// list has run, ready for the next replay.
+    fn finish(&self, list: &ID3D12GraphicsCommandList, slots: u32, keep: impl Fn(&ID3D12Resource)) {
+        keep(&self.mapped.resource);
+        if let Some(staging) = &self.staging {
+            keep(&staging.buffer);
+            // SAFETY: both buffers cover the published slots and are held through execution.
+            unsafe { list.CopyBufferRegion(&self.mapped.resource, 0, &staging.buffer, 0, 8 * u64::from(slots)) };
+        }
+    }
+}
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Structure {}
@@ -4731,11 +4784,20 @@ mod compaction_tests {
     }
 
     #[test]
-    fn only_nvidia_wine_orders_position_copies_before_builds() {
-        for (wine, nvidia) in [(true, true), (true, false), (false, true), (false, false)] {
-            let host = rt_policy(wine, nvidia);
-            assert!(!host.order_position_copies(false));
-            assert_eq!(host.order_position_copies(true), wine && nvidia);
+    fn rdna2_and_nvidia_wine_order_position_copies_only_when_recorded() {
+        use crate::vendor::{HostPolicy, Vendor};
+        for wine in [false, true] {
+            for (vendor, id, order) in [
+                (Vendor::Amd, 0x73df, true),
+                (Vendor::Amd, 0x731f, false),
+                (Vendor::Amd, 0x747e, false),
+                (Vendor::Amd, 0x7550, false),
+                (Vendor::Nvidia, 0x2684, wine),
+            ] {
+                let host = HostPolicy::defaults(vendor, id, "", wine, || None);
+                assert!(!host.order_position_copies(false));
+                assert_eq!(host.order_position_copies(true), order);
+            }
         }
     }
 
@@ -5425,6 +5487,9 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    // The title's barriers come before even the first preparation pass here:
+    // the passes below record theirs directly.
+    l.flush_pending_barriers();
     if ready.rt_host.compact_prebuilt_rt && !rehydrate && jobs.iter().any(|j| j.top) {
         compact_prebuilt(l, &l4);
     }
@@ -5501,7 +5566,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let mut positions = LastDecode::default();
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
-                let constants = [vertices, stride, bias as u32, 0];
+                let constants = [vertices, stride, bias as u32, broken_vertex(crate::vendor::policy().vendor == crate::vendor::Vendor::Amd)];
                 let gpu = positions.output(source, constants, base + at, || {
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
@@ -5653,6 +5718,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // The title's scratch (a host address), or `None`: a range of
             // the layer's buffer, its offset given at publication.
             let title_scratch = match job.scratch {
+                // An update made a full build here needs more than the title gave it: it was
+                // left out, and what it builds was gone from the picture until the title built
+                // it again. It gets the layer's scratch. [fixafail/Legend 0fe08e1939]
+                Some((_, range)) if range < need => {
+                    C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+                    None
+                }
                 Some((gpu, range)) => {
                     let Some(at) = access.recheck_scratch(job.dest, gpu, range, need) else { continue };
                     Some(at)
@@ -5689,7 +5761,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let post_for_job = if updating && !was_compactable {
                 None
             } else {
-                compaction_buffer(&post, post_flags, || post_build(max_slots))
+                compaction_buffer(&post, post_flags, || post_build(max_slots, ready.rt_host)).map(|p| &p.mapped)
             };
             // Reuse a slab lease for a matching level if the build fits.
             // Refits stay in place and use the standing structure's size.
@@ -5857,7 +5929,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return finish_preparation();
     }
-    // The layer's scratch, for a rehydrate call's builds.
+    // The layer's scratch, for a rehydrate call's builds and those the title gave too little.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
@@ -5939,10 +6011,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         before.push(uav_barrier());
     }
     if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        before.push(p.before(&l.list, slots));
     }
     if !before.is_empty() {
-        // SAFETY: an open list; the post-build buffer starts in common.
+        // SAFETY: an open list, the query buffer prepared above.
         unsafe { l4.ResourceBarrier(&before) };
     }
     l.used_pipeline_static("[layer: host ray-tracing builds]");
@@ -5954,7 +6026,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     l.flush_pending_barriers();
     if ready.rt_host.order_position_copies(!writes.is_empty()) {
         // NVIDIA/vkd3d-proton can hang if builds overlap position dispatches
-        // (#6204). This is separate from the inter-build scratch barriers.
+        // (#6204), and so can an RX 6000 (Vodka #4910). This is separate from the
+        // inter-build scratch barriers.
         // SAFETY: an open list, after the position copies and before any build.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
@@ -5963,11 +6036,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
-        let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
+        let post_gpu = post.as_ref().map_or(0, |p| p.gpu().GetGPUVirtualAddress());
         // Whether any build's scratch is the title's (its resource is not
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
-        let mut batch = (descs.len() > 1).then(BuildBatch::default);
+        let mut batch = (descs.len() > 1).then(|| BuildBatch::limited(ready.rt_host.rt_max_concurrent_builds));
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
@@ -5994,9 +6067,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // and later title writes to inputs read here, including on rehydrate.
         let mut after = vec![uav_barrier()];
         if let Some(p) = &post {
-            after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            after.push(transition(p.gpu(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
         l4.ResourceBarrier(&after);
+    }
+    if let Some(p) = &post {
+        p.finish(&l.list, slots, |r| l.keep(r));
     }
     if transient != 0 {
         recording.transient = Some(CountedBytes::new(&TRANSIENT, transient));
@@ -6052,9 +6128,15 @@ struct BuildBatch {
     top: Option<bool>,
     results: BTreeMap<u64, u64>,
     scratch: BTreeMap<u64, u64>,
+    /// At most this many builds between two barriers; 0: no limit.
+    most: u32,
 }
 
 impl BuildBatch {
+    fn limited(most: u32) -> Self {
+        Self { most, ..Self::default() }
+    }
+
     /// Adds a build and says whether a UAV barrier must precede it.
     fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
@@ -6062,7 +6144,9 @@ impl BuildBatch {
         let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
             ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
         };
-        let barrier = self.top.is_some_and(|old| old != top)
+        // Results do not overlap within a batch: one entry for each build in it.
+        let barrier = (self.most != 0 && self.results.len() >= self.most as usize)
+            || self.top.is_some_and(|old| old != top)
             || overlaps(&self.results, dest, dest_end)
             || overlaps(&self.scratch, scratch, scratch_end)
             || overlaps(&self.results, scratch, scratch_end)
@@ -6201,6 +6285,22 @@ mod build_batch_tests {
     }
 
     #[test]
+    fn a_limit_counts_the_builds_since_the_last_barrier() {
+        for limit in [0, 1, 4] {
+            let mut batch = BuildBatch::limited(limit);
+            for n in 0..135u64 {
+                let wait = batch.push(false, 0x1000 + n * 256, 256, 0x10_0000 + n * 256, 256);
+                assert_eq!(wait, limit != 0 && n != 0 && n % u64::from(limit) == 0);
+            }
+        }
+        let mut batch = BuildBatch::limited(2);
+        assert!(!batch.push(false, 0x1000, 256, 0x8000, 256));
+        assert!(batch.push(false, 0x1100, 256, 0x8000, 256)); // the scratch overlaps
+        assert!(!batch.push(false, 0x1200, 256, 0x8100, 256));
+        assert!(batch.push(false, 0x1300, 256, 0x8200, 256));
+    }
+
+    #[test]
     fn interleaved_scratch_and_results_end_the_batch() {
         let mut batch = BuildBatch::default();
         assert!(!batch.push(false, 0x1000, 0x200, 0x8000, 0x200));
@@ -6229,15 +6329,39 @@ const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_P
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
-fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
-    let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, qwords * 8).or_else(|| {
+fn post_build(qwords: u64, policy: &crate::vendor::HostPolicy) -> Option<PostBuildOutput> {
+    let host = host()?;
+    let pool = crate::hostmem::Pool::RayTracing;
+    let bytes = qwords * 8;
+    let allocate = || {
+        if !policy.stage_post_build_in_vram || policy.keep_updatable_rt_whole {
+            let (resource, data) = host.shared_scratch(pool, bytes)?;
+            return Some((resource, data, None));
+        }
+        static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+        let zeros = ZEROS
+            .get_or_init(|| {
+                let (upload, data) = host.upload_buffer(pool, POST_ZERO_BYTES)?;
+                // SAFETY: the whole upload is mapped, and written once before anyone has it.
+                unsafe { data.write_bytes(0, POST_ZERO_BYTES as usize) };
+                Some(upload)
+            })
+            .clone()?;
+        let buffer = buffer(bytes, D3D12_RESOURCE_STATE_COMMON, "host ray tracing: size queries")?;
+        let resource = host.read_back_buffer(pool, bytes)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the READBACK buffer stays mapped for its lifetime.
+        unsafe { resource.Map(0, None, Some(&mut data)) }.ok()?;
+        Some((resource, data.cast::<u8>(), Some(QueryStaging { buffer, zeros })))
+    };
+    let (resource, data, staging) = allocate().or_else(|| {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
         None
     })?;
     crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
-    Some(Arc::new(PostBuild { resource, data }))
+    Some(PostBuildOutput { mapped: Arc::new(PostBuild { resource, data }), staging })
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
@@ -6250,13 +6374,10 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
 /// memory, or that has no copy, is not answered (counted).
 fn give_sizes(
     l: &HostList,
-    post: Option<&Arc<PostBuild>>,
+    post: Option<&PostBuildOutput>,
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<SizeSlot>)],
 ) {
-    if let Some(post) = post {
-        l.keep(&post.resource);
-    }
     let mut copied = PostCopyBarriers::default();
     for (_, k, slot) in descs {
         let job = &jobs[*k];
@@ -6282,9 +6403,9 @@ fn give_sizes(
             // the slot remembers its answer for the title's own copy of it into the entry's
             // readback buffer ([`size_copied`]), which is what its CPU reads.
             if crate::regions::owned(dest as usize, 8) {
-                let from = post.data as usize + 8 * slot.index as usize;
+                let from = post.mapped.data as usize + 8 * slot.index as usize;
                 l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
-                let old = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (post.clone(), from));
+                let old = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (post.mapped.clone(), from));
                 drop(old);
                 continue;
             }
@@ -6298,7 +6419,7 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             let offset = 8 * u64::from(slot.index);
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, offset, 8) };
+            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), post.gpu(), offset, 8) };
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
             copied.push(&copy.buffer);
         }
@@ -6829,7 +6950,7 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
 const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint broken; };
 ByteAddressBuffer vb : register(t0);
 RWByteAddressBuffer outb : register(u0);
 [numthreads(64, 1, 1)]
@@ -6845,13 +6966,22 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
     uint3 u = asuint(o);
     uint3 m = u & 0x7FFFFFFFu;
-    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle).
+    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to what the pass is told (`broken_vertex`).
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
-        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        u = uint3(broken, broken, broken);
     }
     outb.Store3(12u * v, u);
 }
 ";
+
+/// What [`POSITIONS`] writes for each number of a vertex that is none: a quiet NaN, which makes
+/// its triangle inactive. On AMD 0: DXR lets no update switch a triangle on or off, and a
+/// geometry whose header comes in after its first build does just that; Radeon RX 6000 cards
+/// were lost in such an update (Vilocity 5db7f209a6). The offset and scale are the whole
+/// geometry's, so its vertices all go to one point and its triangles have no area.
+const fn broken_vertex(amd: bool) -> u32 {
+    if amd { 0 } else { 0x7FC0_0000 }
+}
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
@@ -8121,7 +8251,7 @@ mod meshlet_bounds_tests {
 
     #[test]
     fn decode_and_positions_enforce_bounds_and_nan_sanitize_on_gpu() {
-        use super::{DECODE, DECODE_ROOT, POSITIONS, POSITIONS_ROOT, Pass, pass};
+        use super::{DECODE, DECODE_ROOT, POSITIONS, POSITIONS_ROOT, Pass, broken_vertex, pass};
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
@@ -8396,7 +8526,8 @@ mod meshlet_bounds_tests {
             run_decode(&mut run_pass, &valid_buf, 8, 4, 2, false, 50),
             vec![0; 6]
         );
-        // 9. POSITIONS sanitization: finite passes through; NaN, Inf, and |coord| > 1e10 map to quiet NaN.
+        // 9. POSITIONS sanitization: finite passes through; NaN, Inf, and |coord| > 1e10 map to quiet NaN,
+        // on AMD to 0.
         let build_pos = |offset: [f32; 3], scale: [f32; 3]| -> Vec<u8> {
             let mut b = Vec::with_capacity(40);
             for f in offset {
@@ -8433,13 +8564,15 @@ mod meshlet_bounds_tests {
             [0.0, f32::INFINITY, 0.0],
             [0.0, 0.0, -2.0e10],
         ] {
-            let out = to_u32s(run_pass(
-                &positions,
-                &build_pos(bad_offset, [1.0, 1.0, 1.0]),
-                &[1, 8, 0, 0],
-                12,
-            ));
-            assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
+            for (amd, written) in [(false, 0x7FC0_0000), (true, 0)] {
+                let out = to_u32s(run_pass(
+                    &positions,
+                    &build_pos(bad_offset, [1.0, 1.0, 1.0]),
+                    &[1, 8, 0, broken_vertex(amd)],
+                    12,
+                ));
+                assert_eq!(out, vec![written; 3], "failed to sanitize {bad_offset:?}, AMD {amd}");
+            }
         }
 
         // TRIANGLES reads the index and vertex streams through aliased root SRVs.
@@ -9493,14 +9626,78 @@ mod cpu_overhaul_tests {
         warp_buffer_of(device, 256)
     }
 
+    #[test]
+    fn staged_queries_clear_unwritten_slots_at_every_replay() {
+        use super::{POST_ZERO_BYTES, PostBuild, PostBuildOutput, QueryStaging, transition};
+        let device = warp_device().expect("WARP device");
+        // An unwritten slot on each side of the zero upload's end.
+        let bytes = POST_ZERO_BYTES + 8;
+        let slots = (bytes / 8) as u32;
+        let value = 0x1234_5678_9abc_def0u64;
+        let zeros = warp_heap_buffer(&device, POST_ZERO_BYTES, D3D12_HEAP_TYPE_UPLOAD).unwrap();
+        let poison = warp_heap_buffer(&device, bytes + 8, D3D12_HEAP_TYPE_UPLOAD).unwrap();
+        let readback = warp_heap_buffer(&device, bytes, D3D12_HEAP_TYPE_READBACK).unwrap();
+        let buffer = warp_buffer_of(&device, bytes).unwrap();
+        // SAFETY: every resource lives through both waits; the uploads are written before
+        // recording and the results read after each execution has finished.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            zeros.Map(0, None, Some(&mut ptr)).unwrap();
+            ptr.cast::<u8>().write_bytes(0, POST_ZERO_BYTES as usize);
+            zeros.Unmap(0, None);
+            poison.Map(0, None, Some(&mut ptr)).unwrap();
+            ptr.cast::<u8>().write_bytes(0x55, bytes as usize);
+            ptr.cast::<u64>().add(slots as usize).write(value);
+            poison.Unmap(0, None);
+            readback.Map(0, None, Some(&mut ptr)).unwrap();
+            let output = PostBuildOutput {
+                mapped: Arc::new(PostBuild { resource: readback, data: ptr.cast() }),
+                staging: Some(QueryStaging { buffer, zeros }),
+            };
+            let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let gpu = output.gpu();
+            list.CopyBufferRegion(gpu, 0, &poison, 0, bytes);
+            list.ResourceBarrier(&[transition(gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            list.ResourceBarrier(&[output.before(&list, slots)]);
+            // A copy stands for one query's result: WARP need not have DXR.
+            list.ResourceBarrier(&[transition(gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyBufferRegion(gpu, 8, &poison, bytes, 8);
+            list.ResourceBarrier(&[transition(gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            output.finish(&list, slots, |_| {});
+            list.Close().unwrap();
+            let commands = [Some(list.cast::<ID3D12CommandList>().unwrap())];
+            for replay in 1..=2 {
+                queue.ExecuteCommandLists(&commands);
+                queue.Signal(&fence, replay).unwrap();
+                fence.SetEventOnCompletion(replay, Default::default()).unwrap();
+                let read = |slot| Structure::qword(&(output.mapped.clone(), slot));
+                assert_eq!((read(0), read(1), read(slots - 1)), (0, value, 0));
+            }
+        }
+    }
+
     pub(super) fn warp_buffer_of(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+        warp_heap_buffer(device, size, D3D12_HEAP_TYPE_DEFAULT)
+    }
+
+    fn warp_heap_buffer(device: &ID3D12Device, size: u64, heap: D3D12_HEAP_TYPE) -> Option<ID3D12Resource> {
+        let (state, flags) = match heap {
+            D3D12_HEAP_TYPE_UPLOAD => (D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE),
+            D3D12_HEAP_TYPE_READBACK => (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE),
+            _ => (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+        };
         use windows::Win32::Graphics::Dxgi::Common::*;
         let mut r: Option<ID3D12Resource> = None;
         // SAFETY: a committed buffer on a live device.
         unsafe {
             device
                 .CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
                     D3D12_HEAP_FLAG_NONE,
                     &D3D12_RESOURCE_DESC {
                         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -9511,10 +9708,10 @@ mod cpu_overhaul_tests {
                         Format: DXGI_FORMAT_UNKNOWN,
                         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        Flags: flags,
                         ..Default::default()
                     },
-                    D3D12_RESOURCE_STATE_COMMON,
+                    state,
                     None,
                     &mut r,
                 )

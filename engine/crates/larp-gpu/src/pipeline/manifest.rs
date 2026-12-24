@@ -60,6 +60,11 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_AB",
+    "LARP_LIST_TYPE_GUARD",
+    "LARP_KEEP_PROGRESS",
+    "LARP_HAIR_SNAPSHOT",
+    "LARP_LASTING_WAIT_S",
     "LARP_KEEP_SRV_LAYOUT",
     "LARP_ANISOTROPY",
     "LARP_FSR_VERSION",
@@ -193,6 +198,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // Where memory on the card is taken from.
     "LARP_GEOMETRY_CHUNK_MB",
     "LARP_GEOMETRY_WHOLE",
+    "LARP_KEEP_IDLE_TILES",
+    "LARP_ROCK_REVERSE",
+    "LARP_ALIAS_HEAP_MAX_MB",
+    "LARP_DESC_READ_YIELD",
+    "LARP_DESCRIPTOR_COARSE_STRIPES",
     "LARP_RT_SLAB_MB",
     "LARP_RT_COMPACT_SEGREGATE",
     "LARP_PERF_OVERLAY",
@@ -215,12 +225,21 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FRAME_RATE",
     "LARP_MEM_LOG",
     "LARP_INSTANCE_LIST_GUARD",
+    // Room in the title's own queues, and its crashes on a pack's entry or an object gone.
+    "LARP_SCENE_QUEUE_ROOM",
+    "LARP_OOM_RESCUE",
+    "LARP_PHASE_QUEUE_WAIT",
+    "LARP_ENTRY_TYPE_GUARD",
+    "LARP_GONE_OBJECTS",
+    "LARP_GONE_OBJECTS_SKIP",
     "LARP_NR_DIRECT_LEGACY",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
     "LARP_MOUSE_RAW_THREAD",
     "LARP_KEPT_BY_HEAP",
     "LARP_MESH_INDIRECT_SPLIT",
+    "LARP_MESH_WIDE",
+    "LARP_MESH_HALF_CHUNKS",
     "LARP_BENCH_CSV",
     "LARP_BENCH_CPU",
     "LARP_DESC_STATS",
@@ -265,6 +284,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_DS_TOUCHPAD",
     "LARP_DS_SDL",
+    "LARP_DUALSENSE",
     // Store entitlements, the DirectStorage cap and queue/thread layout.
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
@@ -309,6 +329,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_SHARE_MIN",
     // SDK discovery paths do not change the title's pipeline descriptions.
     "LARP_DLSS_PATH",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_STREAMLINE_DIR",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
@@ -336,6 +358,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_COMPACT_PREBUILT",
     "LARP_RT_COMPACT_MOST",
     "LARP_RT_SLAB_HEAPS",
+    // The order of the structure builds, not what they read.
+    "LARP_RT_ORDER_POSITION_COPIES",
+    "LARP_RT_MAX_BATCH",
+    "LARP_RT_STAGE_POST_BUILD",
+    "LARP_RT_GATHER_BARRIER",
+    "LARP_NODE_LOCK_PAIR",
+    "LARP_NODE_WAIT_S",
+    "LARP_SCRIPT_GUARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1106,6 +1136,7 @@ mod tests {
             "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
+            "LARP_DLSS_INT8_DIR", "LARP_STREAMLINE_DIR", "LARP_DUALSENSE",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
             "LARP_HEAP_PASS_DEFER_WAIT", "LARP_ENTRY_BUSY_DIRECT", "LARP_HEAP_SCATTER", "LARP_HEAP_GAP",
@@ -1130,7 +1161,7 @@ mod tests {
             "LARP_MODS_DIR", "LARP_NO_MODS", "LARP_MNK",
             "LARP_CAPTURE_UNKNOWN", "LARP_CAPTURE_WORLD_UNKNOWN", "LARP_CAPTUREX",
             "LARP_REPLAY_UNKNOWN", "LARP_TABLE_REPLAY_UNKNOWN",
-            "LARP_FSR_PATH_EXTRA",
+            "LARP_FSR_PATH_EXTRA", "LARP_STREAMLINE_DIR_EXTRA", "LARP_DUALSENSE_UNKNOWN",
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_SEND_AS_PREPARED_UNKNOWN",
@@ -1188,7 +1219,11 @@ mod tests {
     fn rt_memory_settings_preserve_blob_and_manifest_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in ["LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS"] {
+        for key in [
+            "LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS",
+            "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
+            "LARP_RT_GATHER_BARRIER",
+        ] {
             assert!(!affects_blobs(OsStr::new(key)));
             for value in ["0", "1", "256"] {
                 let mut changed = base.clone();

@@ -11,6 +11,7 @@ A build of the Xbox Series compatibility layer for Windows, tuned for AMD Radeon
 ## What it has
 
 - **Cards without mesh shaders.** Radeon RX 5000 (RDNA1) and similar cards run through compute emulation, based on NoMesh.
+- **Colours without ray tracing.** Cards that cannot trace rays get replaced indirect light, reflections and white balance, checked side by side with the ray-traced picture.
 - **Anti-Lag on any card.** AMD's Anti-Lag 2 where the driver has it, the layer's own pacing elsewhere. It also works with frame generation.
 - **A benchmark.** The game flies through 10 places by itself and lists the FPS of each, with the settings used. It works on a copy of your saves.
 - **A launcher in one file.** Settings with presets, keyboard and mouse bindings, saves, mods, shader preparation and missing parts. In English and Polish.
@@ -34,7 +35,7 @@ Radeon RX 7800 XT, Ryzen 9 9950X, 1920x1200, Series X mode, FSR at native resolu
 | Key Lento | 39.0 | 21.4 |
 | Downtown, night | 38.3 | 27.2 |
 
-The RX 5000 path was tested in a simulation on the RX 7800 XT, with mesh shaders off and less video memory. It still needs reports from real cards.
+The path for RX 5000 is tested mostly on the RX 7800 XT with mesh shaders and ray tracing switched off. It has been played on a real RX 5700 XT, where an earlier build once lost the card (`0x887A0006`). The cause is not known yet, so reports from real cards are welcome.
 
 ## Use it
 
@@ -44,7 +45,7 @@ The RX 5000 path was tested in a simulation on the RX 7800 XT, with mesh shaders
 
 The first start takes longer, because the shaders are compiled. You can do that ahead under **Performance > Shaders**.
 
-You need Windows 10 or 11 (64-bit), a CPU with AVX2 and a Direct3D 12 card. With 8 GB of video memory, start in Series S mode. The game commits about 24 GB of memory, so leave the Windows page file on automatic.
+You need Windows 10 or 11 (64-bit), a CPU with AVX2 and a Direct3D 12 card. With 8 GB of video memory, start in Series S mode. The game commits about 24 GB of memory, so the Windows page file should be at least 12 GB. The launcher checks it and can set it for you.
 
 ## What is where
 

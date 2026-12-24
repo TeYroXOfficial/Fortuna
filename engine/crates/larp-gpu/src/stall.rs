@@ -275,6 +275,9 @@ pub(crate) fn start() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
+                if let Some(text) = NOTICES.get().and_then(|take| take()) {
+                    tracing::warn!("{text}");
+                }
                 let now = crate::frame::current();
                 #[cfg(feature = "diagnostics")]
                 ticks::report(&mut last_tick_report, now);
@@ -307,6 +310,14 @@ pub(crate) fn start() {
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
 /// [`stacks_with`]).
 static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// What has something to log now and then ([`notices_from`]).
+static NOTICES: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// Keeps `take`, asked at each look of the stall thread.
+pub(crate) fn notices_from(take: fn() -> Option<String>) {
+    let _ = NOTICES.set(take);
+}
 
 /// Keeps `dump` for [`stacks`].
 pub(crate) fn stacks_with(dump: fn()) {

@@ -2377,6 +2377,14 @@ pub(crate) fn sync_wait(list: &HostList) {
     recorded(list, stats::SITE_SYNC);
 }
 
+/// A full barrier of ours, in the list at once and never held back to be joined with others:
+/// for the place between a bind and its execution.
+pub(crate) fn full_now(list: &HostList) {
+    list.note_barriers(&[FULL], &[]);
+    list.bump_indirect_epoch();
+    record(&list.list7, &[FULL], &[]);
+}
+
 /// The title's wait for earlier work as [`sync_wait`] records it.
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7) {
     record(list, &[FULL], &[]);

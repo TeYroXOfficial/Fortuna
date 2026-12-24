@@ -226,6 +226,8 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
+    /// How far the card came, for a GPU crash's report.
+    pub(crate) crumbs: crate::crumbs::OnList,
 }
 
 impl OnList {
@@ -235,6 +237,7 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
+        self.crumbs.reset();
         if !on() {
             return;
         }
@@ -288,6 +291,7 @@ fn stamps(count: u32) -> Option<Stamps> {
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
     let timed = times();
     if !larp_tracy::ON && !timed {
+        list.zones.crumbs.mark(&list.list, what | 1, name);
         return;
     }
     let scope = SCOPE.get();
@@ -341,6 +345,7 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
+    list.zones.crumbs.close(&list.list);
     if !on() {
         return;
     }

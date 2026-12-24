@@ -11,6 +11,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub mod loops;
 pub mod opt;
 mod pairs;
+#[cfg(test)]
+mod run_tests;
+#[cfg(test)]
+pub(crate) use run_tests::*;
 mod tails;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
@@ -344,6 +348,9 @@ pub(crate) struct Module {
     /// A pixel program ([`Self::set_pixel_stage`]): what the passes of
     /// `LARP_GFX_REG_OPT` are for.
     pixel_stage: bool,
+    /// A compute program for a Radeon card, whose repeated values are placed
+    /// once (`opt::values`; `LARP_PLACE_VALUES`).
+    pub(crate) place_shared: bool,
     /// `LARP_ABI_WIDE_LOADS` and `LARP_GFX_REG_OPT` as this module takes
     /// them (`None`: as the environment says); tests set both ways.
     abi_wide: Option<bool>,
@@ -1282,6 +1289,153 @@ impl Module {
             self.globals[n as usize].private = true;
         }
         g
+    }
+
+    /// Turns `slot` (an `i32` [`Self::private_global`], 0 at the start) into plain values: each
+    /// load becomes what was last stored on the way to it, with a phi only where two ways that
+    /// differ meet. The loads of `zero` read 0 and are no reason for a phi. Run it once every
+    /// block has its terminator; nothing of the variable is left in any block, so no later pass
+    /// takes its stores for writes to memory.
+    pub(crate) fn promote_i32(&mut self, slot: V, zero: &[V]) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Val {
+            Is(V),
+            /// The value at the start of block `n`.
+            At(usize),
+        }
+        let n = self.blocks.len();
+        let none = self.i32(0);
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in 0..n {
+            for &t in successors(self.blocks[b].term).iter() {
+                preds[t].push(b);
+            }
+        }
+        // What each block leaves behind, and what each load in it reads.
+        let mut out: Vec<Val> = (0..n).map(Val::At).collect();
+        let mut loads: Vec<(u32, Val)> = Vec::new();
+        for b in 0..n {
+            let mut now = Val::At(b);
+            let insts = &self.insts;
+            self.blocks[b].body.retain(|&i| match insts[i as usize].op {
+                Op::Load(p) if p == slot => {
+                    loads.push((i, if zero.contains(&V::Inst(i)) { Val::Is(none) } else { now }));
+                    false
+                }
+                Op::Store(p, v) if p == slot => {
+                    now = Val::Is(v);
+                    false
+                }
+                _ => true,
+            });
+            out[b] = now;
+        }
+        // A stored value may itself be a load of the variable.
+        let read: HashMap<u32, Val> = loads.iter().copied().collect();
+        let of_load = |mut v: Val| {
+            for _ in 0..=loads.len() {
+                let Val::Is(V::Inst(i)) = v else { return v };
+                let Some(&next) = read.get(&i) else { return v };
+                v = next;
+            }
+            Val::Is(none)
+        };
+        // The start of a block with one way in (or several that agree) is that way's end.
+        let mut at: Vec<Val> = (0..n).map(Val::At).collect();
+        for b in 0..n {
+            if b == 0 || preds[b].is_empty() {
+                at[b] = Val::Is(none);
+            }
+        }
+        let resolve = |at: &[Val], mut v: Val| {
+            for _ in 0..=2 * n {
+                v = of_load(v);
+                match v {
+                    Val::At(b) if at[b] != Val::At(b) => v = at[b],
+                    _ => return v,
+                }
+            }
+            Val::Is(none)
+        };
+        loop {
+            let mut changed = false;
+            for b in 1..n {
+                if at[b] != Val::At(b) {
+                    continue;
+                }
+                let mut only = None;
+                let mut differ = false;
+                for &p in &preds[b] {
+                    let v = resolve(&at, out[p]);
+                    if v == Val::At(b) {
+                        continue;
+                    }
+                    differ |= *only.get_or_insert(v) != v;
+                }
+                if !differ {
+                    at[b] = only.unwrap_or(Val::Is(none));
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Phis where a load's value needs one, and where theirs do.
+        let mut phi: Vec<Option<V>> = vec![None; n];
+        let mut work = Vec::new();
+        let mut want = |m: &mut Self, work: &mut Vec<usize>, v: Val| match v {
+            Val::Is(v) => v,
+            Val::At(b) => *phi[b].get_or_insert_with(|| {
+                work.push(b);
+                let ty = m.int(32);
+                m.phi(b, ty)
+            }),
+        };
+        let mut by: HashMap<u32, V> = HashMap::new();
+        for &(i, v) in &loads {
+            let v = resolve(&at, v);
+            let v = want(self, &mut work, v);
+            by.insert(i, v);
+        }
+        while let Some(b) = work.pop() {
+            let mut incoming = Vec::new();
+            for &p in &preds[b] {
+                let v = resolve(&at, out[p]);
+                incoming.push((want(self, &mut work, v), p));
+            }
+            let V::Inst(i) = want(self, &mut work, Val::At(b)) else { unreachable!() };
+            self.insts[i as usize].op = Op::Phi(incoming);
+        }
+        let swap = |v: &mut V| {
+            if let V::Inst(i) = *v
+                && let Some(&to) = by.get(&i)
+            {
+                *v = to;
+            }
+        };
+        for b in 0..n {
+            for k in 0..self.blocks[b].phis.len() + self.blocks[b].body.len() {
+                let blk = &self.blocks[b];
+                let i = *blk.phis.get(k).unwrap_or_else(|| &blk.body[k - blk.phis.len()]);
+                map_operands(&mut self.insts[i as usize].op, swap);
+            }
+            if let Some(Term::CondBr(c, ..)) = &mut self.blocks[b].term {
+                swap(c);
+            }
+        }
+        // The loads and stores are in no block any more, but later passes renumber the operands of
+        // every instruction made, and the variable has no number from here on.
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| if *v == slot { *v = none });
+        }
+        // Declared but unused, an internal variable is refused by the validator: it goes with
+        // the last global, which it is unless a table was made after it.
+        if let V::Global(g) = slot
+            && g as usize + 1 == self.globals.len()
+        {
+            self.globals.pop();
+        }
     }
 
     /// An internal constant global initialised with the constant `init`.

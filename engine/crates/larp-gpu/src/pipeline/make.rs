@@ -1269,10 +1269,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else if p.made.get().is_none() {
-        if compiler_guard::active() {
-            bump(p);
-        }
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        // The title stands still for this one: made next, not behind all asked for before it.
+        bump(p);
         wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
     }
     let waited = started.elapsed();
@@ -1348,7 +1347,24 @@ fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
     if startup || p.culls() {
         return None;
     }
-    Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
+    if p.lasting() {
+        return Some(lasting_wait().max(Duration::from_secs(10)));
+    }
+    Some(Duration::from_secs(4))
+}
+
+/// `LARP_LASTING_WAIT_S`: the seconds work that is written once and read for
+/// long ([`Pending::lasting`]) waits for its pipeline in play before it is
+/// left out (`0`: 10, as before). Some of it the title runs once, a
+/// character's skin, makeup and hair as it loads: left out, the picture stays
+/// wrong until that is next loaded. The limit is there for a compile that
+/// never ends. After tequila 93939cf881 (GPL-3.0).
+fn lasting_wait() -> Duration {
+    static LIMIT: OnceLock<Duration> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let set = std::env::var("LARP_LASTING_WAIT_S").ok().and_then(|v| v.trim().parse().ok());
+        Duration::from_secs(set.unwrap_or(120))
+    })
 }
 
 fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Duration>) {
@@ -3999,7 +4015,7 @@ mod tests {
         assert!(p.made.get().is_none());
 
         let compute = Pending::new(vec![test_shader("compute", "0123456789abcdef")], None);
-        assert_eq!(worker_wait_limit(&compute, false), Some(Duration::from_secs(10)));
+        assert_eq!(worker_wait_limit(&compute, false), Some(lasting_wait().max(Duration::from_secs(10))));
         wait_for_worker(&compute, 44, Instant::now(), Some(Duration::ZERO));
         assert!(compute.slow.load(Ordering::Relaxed));
     }

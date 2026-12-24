@@ -14,6 +14,7 @@ mod reports;
 mod saves;
 mod shaders;
 mod updates;
+mod versions;
 
 use art::*;
 use eframe::egui::*;
@@ -97,7 +98,7 @@ fn tabs(page: Page) -> &'static [(&'static str, &'static str)] {
         Page::Speed => &[("Świat", "World"), ("Cienie i tekstury", "Shadows and textures"), ("Pamięć karty", "Video memory"), ("Opóźnienie i panel", "Input lag and panel"), ("Shadery", "Shaders")],
         Page::Controls => &[("Klawiatura", "Keyboard"), ("Mysz", "Mouse"), ("Pojazdy", "Vehicles"), ("Pad", "Controller"), ("Kamera", "Camera")],
         Page::Expert => &[("Światło i cienie", "Light and shadows"), ("Tekstury i zasięg", "Textures and distance"), ("Woda i odbicia", "Water and reflections"), ("Postacie i natura", "People and nature"), ("Reszta", "The rest")],
-        Page::System => &[("Gra i foldery", "Game and folders"), ("Fortuna", "Fortuna"), ("Ten komputer", "This computer")],
+        Page::System => &[("Gra i foldery", "Game and folders"), ("Wersje", "Versions"), ("Fortuna", "Fortuna"), ("Ten komputer", "This computer")],
     }
 }
 
@@ -327,6 +328,12 @@ struct App {
     pack: Pack,
     parts: Vec<Part>,
     work: Option<parts::Work>,
+    /// It brings only what the game starts without.
+    aside: bool,
+    /// The missing libraries were asked for once by themselves.
+    filled: bool,
+    /// Windows' question about the page file under way.
+    paging: Option<Slot<game::Paged>>,
     catch: Option<keys::Catch>,
     /// The launcher for another PC being made, then how it went.
     full: Option<Arc<Mutex<Option<Result<u64, String>>>>>,
@@ -336,6 +343,10 @@ struct App {
     /// A folder of saves the player pointed at.
     pointed: Option<saves::Place>,
     mods: Vec<mods::Mod>,
+    /// The builds of the layer on this PC.
+    versions: Vec<versions::Version>,
+    /// And those on the maker's server.
+    shelf: updates::OnShelf,
     adding: Option<Slot<Result<Vec<String>, String>>>,
     preparing: Option<shaders::Preparing>,
     /// The benchmarks made, the newest first, and the one shown.
@@ -395,7 +406,11 @@ impl App {
         let root = game::root(after("--root", 1).map(PathBuf::from));
         let shot = after("--shot", 2).map(|f| Shot { file: f.into(), frames: 0 });
         let page = after("--shot", 1).and_then(|n| n.parse::<usize>().ok()).and_then(|n| PAGES.get(n)).map_or(Page::Play, |p| p.0);
-        let machine = Machine::read();
+        let mut machine = Machine::read();
+        // `--card <name>`: as if this PC had that card.
+        if let Some(c) = after("--card", 1) {
+            machine.card = c;
+        }
         let pack = std::env::current_exe().map(|e| Pack::of(&e)).unwrap_or_default();
         let mut cfg = Config::load(&root);
         // With 6 GB the game does not get past its loading screen otherwise.
@@ -409,8 +424,13 @@ impl App {
         lang::choose(&cfg.language);
         let mut app = App {
             parts: parts::look(&root, &machine, &pack),
+            versions: versions::look(&root, &pack),
+            shelf: Default::default(),
             pack,
             work: None,
+            aside: false,
+            filled: shot.is_some(),
+            paging: None,
             // `--catch <action>`: for checking its look.
             catch: after("--catch", 1).map(|a| keys::Catch::of(a, 0)),
             full: None,
@@ -476,13 +496,22 @@ impl App {
             }
         }
         app.at_once = args.iter().any(|a| a == "--update");
-        // `--paging <GB>`: for checking its look.
-        if let Some(g) = after("--paging", 1).and_then(|g| g.parse().ok()) {
-            (app.machine.lends_gb, app.machine.lends_most_gb) = (g, Some(g)); app.foreign = false;
+        // `--paging <GB>`: a page file of that size, for checking its look.
+        if let Some(g) = after("--paging", 1).and_then(|g| g.parse::<u64>().ok()) {
+            (app.machine.paging, app.foreign) = (Some((g * 1024, g * 1024)), false);
+        }
+        if app.shot.is_none() && !app.foreign {
+            app.suit_card();
         }
         // `--news <done>/<size>`: for checking its look.
         if let Some((a, b)) = after("--news", 1).and_then(|n| n.split_once('/').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))) {
             *updates::job(&app.update) = updates::Job { found: Some(updates::Release { version: "v0.9".into(), size: b, notes: "Szybszy teren i poprawione światło w pomieszczeniach.".into(), ..Default::default() }), loading: a > 0, done: a, ..Default::default() };
+        }
+        // `--shelf <done>/<size>`: older releases, for checking their look.
+        if let Some((a, b)) = after("--shelf", 1).and_then(|n| n.split_once('/').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))) {
+            let r = |v: &str, made| updates::Release { version: v.into(), size: b, made, notes: "Mniej zacięć i crashy, także w misjach. Lepsze użycie pamięci karty.\nDruga linia".into(), ..Default::default() };
+            let list = vec![r("v0.8.8-max30", 1797000000), r("v0.8.8-max29", 1796000000)];
+            *updates::shelf(&app.shelf) = updates::Shelf { asked: true, loading: (a > 0).then(|| list[0].clone()), done: a, list, ..Default::default() };
         }
         // A shortcut straight into the game.
         if args.iter().any(|a| a == "--play") {
@@ -525,6 +554,31 @@ impl App {
                 self.tell(format!("{}: {e}", tr("Nie zapisano ustawień", "Settings were not saved")), CORAL);
                 false
             }
+        }
+    }
+
+    /// The upscaler this PC's card runs best, once for each card.
+    fn suit_card(&mut self) {
+        if self.machine.card.is_empty() || self.cfg.card_for == self.machine.card {
+            return;
+        }
+        let new = self.machine.suits(&self.now("upscaler"), &self.now("frame_generator"));
+        if !new.is_empty() {
+            if !self.set(&new) {
+                return;
+            }
+            let up = value("upscaler", &self.now("upscaler"));
+            self.tell(format!("{}: {}. {} {up}.", tr("Wykryta karta", "Card found"), self.machine.card, tr("Skalowanie ustawione na", "Upscaling set to")), PALM);
+        }
+        self.cfg.card_for = self.machine.card.clone();
+        self.save_config();
+    }
+
+    /// Asks Windows for a page file large enough, beside the window.
+    fn set_paging(&mut self, ctx: &Context) {
+        if self.paging.is_none() {
+            let m = self.machine.clone();
+            self.paging = Some(beside(ctx, move || game::set_paging(&m)));
         }
     }
 
@@ -803,10 +857,26 @@ impl App {
             self.work = None;
             self.parts = parts::look(&self.root, &self.machine, &self.pack);
             self.version = game::version(&self.root);
+            self.versions = versions::look(&self.root, &self.pack);
             match end {
                 Ok(()) => self.tell(tr("Składniki gotowe", "Components are ready"), PALM),
                 Err(e) if e.is_empty() => self.tell(tr("Przerwano. To, co już pobrane, zostało.", "Stopped. What was already brought stays."), SUN),
                 Err(e) => self.tell(e, CORAL),
+            }
+        }
+        // What this card can use comes by itself, once the game can start.
+        if !self.filled && self.work.is_none() && !self.in_game() && !self.lacking() {
+            self.filled = true;
+            self.bring(self.to_bring(), ctx);
+        }
+        if let Some(end) = taken(&self.paging) {
+            self.paging = None;
+            self.machine.read_paging();
+            match end {
+                game::Paged::Done => self.tell(tr("Plik wymiany ustawiony. Uruchom Windows ponownie.", "The page file is set. Restart Windows."), PALM),
+                game::Paged::Refused => self.tell(tr("Bez zgody Windows nic nie zmieniono.", "Without Windows' permission nothing was changed."), SUN),
+                game::Paged::Full => self.tell(tr("Za mało miejsca na dysku na plik wymiany. Zwolnij miejsce i spróbuj ponownie.", "Too little disk space for the page file. Free some and try again."), CORAL),
+                game::Paged::Failed => self.tell(tr("Nie udało się. Ustaw go ręcznie: strona System, Ten komputer.", "It did not work. Set it by hand: System page, This computer."), CORAL),
             }
         }
         let made = self.full.as_ref().and_then(|f| f.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -977,6 +1047,7 @@ impl App {
                 self.turned = Instant::now();
                 self.parts = parts::look(&self.root, &self.machine, &self.pack);
                 self.mods = mods::look(&self.root);
+                self.versions = versions::look(&self.root, &self.pack);
                 if page == Page::Saves {
                     self.find_saves(ui.ctx());
                 }
@@ -1028,14 +1099,16 @@ impl App {
         } else if let Some(s) = &self.preparing {
             let (words, _) = far(s);
             (tr("Przygotowuję shadery", "Preparing the shaders").into(), words, PALM)
-        } else if self.work.is_some() {
+        } else if self.held() {
             (tr("Przygotowuję składniki", "Getting things ready").into(), tr("Postęp widać na stronie Składniki.", "The Components page shows how far it is.").into(), PALM)
         } else if self.lacking() {
             (tr("Brakuje kilku składników", "Some components are missing").into(), tr("Fortuna je doda. Potem wskażesz swoją grę.", "Fortuna will add them. Then you choose your game.").into(), SUN)
         } else if self.cfg.game_exe.is_empty() {
             (tr("Wskaż grę, żeby zacząć", "Choose the game to begin").into(), tr("Potrzebny jest plik game_scarlett_master.exe.", "The file game_scarlett_master.exe is needed.").into(), SUN)
         } else if self.machine.lends_too_little() {
-            (tr("Za mały plik wymiany Windows", "The Windows page file is too small").into(), tr("Gra może się wywalić mimo wolnego RAM-u. Zakładka Zaawansowane, Zmień, zaznacz rozmiar automatyczny.", "The game can crash even with RAM free. Advanced tab, Change, tick the automatic size.").into(), SUN)
+            (tr("Za mały plik wymiany Windows", "The Windows page file is too small").into(), tr("Gra może się wywalić mimo wolnego RAM-u. Potrzeba co najmniej 12 GB.", "The game can crash even with RAM free. It needs at least 12 GB.").into(), SUN)
+        } else if self.machine.paging_waits() {
+            (tr("Uruchom Windows ponownie", "Restart Windows").into(), tr("Dopiero wtedy zadziała nowy plik wymiany.", "Only then does the new page file work.").into(), SUN)
         } else {
             (self.summary(), self.history(), IVORY)
         };
@@ -1052,7 +1125,7 @@ impl App {
         }
         let b = Rect::from_min_size(pos2(x, full.bottom() - 186.0), vec2(272.0, 68.0));
         let ctx = ui.ctx().clone();
-        if !self.in_game() && (self.lacking() || self.work.is_some()) {
+        if !self.in_game() && (self.lacking() || self.held()) {
             if loud(ui, b, tr("PRZYGOTUJ", "GET READY"), "\u{E896}", self.work.is_none()).clicked() {
                 self.page = Page::Parts;
                 self.turned = Instant::now();
@@ -1092,7 +1165,7 @@ impl App {
                     self.save_config();
                 }
                 if self.machine.lends_too_little() && button(ui, "\u{E713}", tr("Ustaw plik wymiany", "Set the page file"), IVORY).clicked() {
-                    game::open_paging();
+                    self.set_paging(&ctx);
                 }
             }
             if let Some(log) = self.ended.as_ref().filter(|e| e.code != Some(0)).map(|e| e.log.clone()) {
@@ -1259,7 +1332,7 @@ impl App {
 
     fn option(&mut self, ui: &mut Ui, key: &str) {
         let now = self.now(key);
-        let nvidia = self.machine.nvidia();
+        let rtx = if key == "frame_generator" { self.machine.nvidia() } else { self.machine.rtx() };
         let Some(o) = self.opt(key) else { return };
         let (mut label, mut about) = self.names(o);
         if key == "anti_lag" {
@@ -1268,7 +1341,7 @@ impl App {
         if o.when == "start" && !self.in_game() {
             about.push_str(if about.is_empty() { tr("Wchodzi po uruchomieniu gry.", "Takes effect when the game starts.") } else { tr(" Wchodzi po uruchomieniu gry.", " Takes effect when the game starts.") });
         }
-        let choices: Vec<String> = std::iter::once("default".to_owned()).chain(o.choices.iter().filter(|c| nvidia || *c != "dlss").cloned()).collect();
+        let choices: Vec<String> = std::iter::once("default".to_owned()).chain(o.choices.iter().filter(|c| rtx || *c != "dlss").cloned()).collect();
         let names: Vec<String> = choices.iter().map(|c| value(key, c)).collect();
         let at = choices.iter().position(|c| *c == now);
         if let Some(i) = row(ui, key, &label, &about, now != "default", at, &value(key, &now), &names) {
@@ -1285,7 +1358,9 @@ impl App {
         let w = (ui.available_width() - 36.0) / 4.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
+            let (rtx, rtx_frames) = (self.machine.rtx(), self.machine.rtx_frames());
             for (i, (name, about, list)) in PRESETS.iter().enumerate() {
+                let list: Vec<(&str, &str)> = list.iter().map(|&(k, v)| (k, if v == "fsr" && if k == "upscaler" { rtx } else { rtx_frames } { "dlss" } else { v })).collect();
                 let like_console = PS5_PRO.iter().all(|(k, v)| self.now(k) == *v);
                 let on = list.iter().all(|(k, v)| self.now(k) == *v) && like_console == (i == CONSOLE);
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 92.0), Sense::click());
@@ -1294,7 +1369,7 @@ impl App {
                 ui.painter().rect(r, 12.0, if resp.hovered() { LIFT } else { DEEP }, Stroke::new(if on { 2.0 } else { 1.0 }, edge), StrokeKind::Inside);
                 let p = ui.painter().with_clip_rect(r);
                 p.text(r.min + vec2(16.0, 14.0), Align2::LEFT_TOP, tr(name[0], name[1]), bold(16.0), IVORY);
-                let g = p.layout(tr(about[0], about[1]).to_owned(), text(12.5), HAZE, w - 30.0);
+                let g = p.layout(if rtx { tr(about[0], about[1]).replace("FSR", "DLSS") } else { tr(about[0], about[1]).to_owned() }, text(12.5), HAZE, w - 30.0);
                 p.galley(r.min + vec2(16.0, 37.0), g, HAZE);
                 if on {
                     p.text(pos2(r.right() - 16.0, r.top() + 24.0), Align2::RIGHT_CENTER, "\u{E73E}", icon(15.0), PALM);
@@ -1522,7 +1597,8 @@ impl App {
                     self.save_config();
                 }
             }
-            1 => {
+            1 => self.versions_tab(ui),
+            2 => {
                 self.own(ui, "language", "Język / Language", tr("Auto bierze język systemu Windows.", "Auto takes the language of Windows."), &[("", "Auto"), ("pl", "Polski"), ("en", "English")], |c| &mut c.language);
                 lang::choose(&self.cfg.language);
                 self.own(ui, "after", tr("Okno po uruchomieniu gry", "Window after starting the game"), tr("Zwinięte wróci samo, gdy skończysz grać.", "Minimised, it comes back by itself when you stop playing."), &[("minimize", tr("Zwiń", "Minimise")), ("stay", tr("Zostaw", "Keep")), ("close", tr("Zamknij", "Close"))], |c| &mut c.after_start);
@@ -1537,9 +1613,9 @@ impl App {
                 let m = &self.machine;
                 for (k, v) in [
                     (tr("Karta", "Card"), format!("{}, {:.0} GB", m.card, m.vram_gb)),
-                    (tr("Procesor", "Processor"), format!("{} {}", m.threads, tr("wątków", "threads"))),
+                    (tr("Procesor", "Processor"), m.cpu.clone()),
                     (tr("Pamięć", "Memory"), format!("{:.0} GB", m.ram_gb)),
-                    (tr("RAM i plik wymiany", "RAM and page file"), format!("{:.0} GB{}", m.lends_gb, if m.lends_too_little() { tr(", za mało dla gry", ", too little for the game") } else { "" })),
+                    (tr("Plik wymiany", "Page file"), format!("{:.0} GB{}", (m.lends_gb - m.ram_gb).max(0.0), if m.lends_too_little() { tr(", za mało dla gry", ", too little for the game") } else if m.paging_waits() { tr(", nowy rozmiar po restarcie Windows", ", new size after restarting Windows") } else if m.paging.is_none() { tr(", rozmiar dobiera Windows", ", sized by Windows") } else { "" })),
                     (tr("Ekran", "Screen"), format!("{} × {}, {} Hz", m.screen.0, m.screen.1, m.screen.2)),
                     (tr("Wersja gry na PC", "PC build"), self.version.clone()),
                 ] {
@@ -1547,6 +1623,27 @@ impl App {
                         let (r, _) = ui.allocate_exact_size(vec2(150.0, 26.0), Sense::hover());
                         ui.painter().text(r.left_center(), Align2::LEFT_CENTER, k, text(14.5), HAZE);
                         ui.label(RichText::new(v).font(text(14.5)).color(IVORY));
+                    });
+                }
+                if m.lends_too_little() {
+                    let (least, most) = m.page_wish();
+                    ui.add_space(18.0);
+                    section(ui, tr("Plik wymiany", "Page file"));
+                    let how = if polish() {
+                        format!("Fortuna ustawi od {least} do {most} MB, a Windows zapyta o zgodę. Potem uruchom Windows ponownie.\n\nRęcznie: otwórz okno Windows, zakładka Zaawansowane, Zmień. Odznacz automatyczne zarządzanie, wybierz Rozmiar niestandardowy, początkowy {least}, maksymalny {most}. Kliknij Ustaw i OK, uruchom Windows ponownie.")
+                    } else {
+                        format!("Fortuna sets {least} to {most} MB and Windows asks first. Then restart Windows.\n\nBy hand: open Windows' window, Advanced tab, Change. Untick the automatic size, choose Custom size, initial {least}, maximum {most}. Click Set and OK, restart Windows.")
+                    };
+                    ui.label(RichText::new(how).font(text(14.0)).color(HAZE));
+                    ui.add_space(10.0);
+                    let ctx = ui.ctx().clone();
+                    ui.horizontal(|ui| {
+                        if button(ui, "\u{E713}", tr("Ustaw za mnie", "Set it for me"), SUN).clicked() {
+                            self.set_paging(&ctx);
+                        }
+                        if button(ui, "\u{E8A7}", tr("Otwórz okno Windows", "Open Windows' window"), IVORY).clicked() {
+                            game::open_paging();
+                        }
                     });
                 }
             }
@@ -1598,8 +1695,14 @@ impl App {
         self.parts.iter().filter(|p| p.need != Need::Not && matches!(p.state, State::Missing(_))).cloned().collect()
     }
 
+    /// Whether the game has to wait for what is being brought.
+    fn held(&self) -> bool {
+        self.work.is_some() && !(self.aside && matches!(self.now("upscaler").as_str(), "default" | "off" | "fsr" | "dittosr"))
+    }
+
     fn bring(&mut self, list: Vec<Part>, ctx: &Context) {
         if self.work.is_none() && !list.is_empty() {
+            self.aside = list.iter().all(|p| p.need != Need::Must);
             let ctx = ctx.clone();
             self.work = Some(parts::bring(self.root.clone(), list, self.pack.clone(), move || ctx.request_repaint()));
         }
@@ -1646,6 +1749,17 @@ impl App {
         let words = if game { self.cfg.game_exe.clone() } else { tr("Twoja kopia, plik game_scarlett_master.exe. Fortuna jej nie pobiera.", "Your own copy, the file game_scarlett_master.exe. Fortuna does not download it.").into() };
         if part_row(ui, tr("Gra", "The game"), &words, if game { End::Word(tr("Jest", "In place"), PALM) } else { End::Button(tr("Wskaż", "Choose").into()) }, true) {
             self.choose_game();
+        }
+        let short = self.machine.lends_too_little();
+        let (words, end) = if short {
+            (tr("Co najmniej 12 GB, inaczej gra może się wywalić. Windows zapyta o zgodę.", "At least 12 GB, or the game can crash. Windows will ask first."), End::Button(tr("Ustaw", "Set").into()))
+        } else if self.machine.paging_waits() {
+            (tr("Zadziała po ponownym uruchomieniu Windows.", "Works after Windows is restarted."), End::Word(tr("Czeka", "Waiting"), SUN))
+        } else {
+            (tr("Zapas pamięci dla gry na dysku.", "Room for the game's memory on the disk."), End::Word(tr("Jest", "In place"), PALM))
+        };
+        if part_row(ui, tr("Plik wymiany Windows", "Windows page file"), words, end, true) {
+            self.set_paging(&ctx);
         }
         for p in self.parts.clone() {
             let end = match p.state {
@@ -1700,6 +1814,131 @@ impl App {
 }
 
 impl App {
+    // ---- versions --------------------------------------------------------
+
+    fn versions_tab(&mut self, ui: &mut Ui) {
+        section(ui, tr("Wersja silnika gry", "Version of the game's layer"));
+        ui.label(RichText::new(tr("Każda wersja ma własny silnik i shadery. Zapisy, ustawienia i mody są wspólne. Pierwsze uruchomienie po zmianie może trwać dłużej, bo shadery przygotują się od nowa.", "Each version has its own layer and shaders. Saves, settings and mods are shared. The first start after a change can take longer, as the shaders are made again.")).font(text(14.0)).color(HAZE));
+        ui.add_space(12.0);
+        let (mut take, mut drop) = (None, None);
+        for v in &self.versions {
+            let used = v.place == versions::Place::InUse;
+            let mut words = vec![match v.place {
+                versions::Place::InUse => tr("Z tej wersji uruchamia się gra", "The game starts with this one").to_owned(),
+                versions::Place::Folder(_) => tr("Na dysku", "On the disk").to_owned(),
+                versions::Place::Carried => tr("W pliku Fortuny", "Inside Fortuna's file").to_owned(),
+            }];
+            words.extend((v.made > 0).then(|| game::when(v.made)));
+            words.extend((v.bytes > 0).then(|| megabytes(v.bytes)));
+            item_row(ui, ("version", &v.name, format!("{:?}", v.place)), if used { "\u{E73E}" } else { "\u{E81C}" }, if used { PALM } else { HAZE }, &v.name, &words.join("  ·  "), 230.0, |ui| {
+                if used {
+                    ui.label(RichText::new(tr("W użyciu", "In use")).font(text(14.0)).color(PALM));
+                    return;
+                }
+                if let versions::Place::Folder(d) = &v.place {
+                    if button(ui, "\u{E74D}", "", HAZE).on_hover_text(tr("Przenieś do kosza", "Move to the bin")).clicked() {
+                        drop = Some((v.name.clone(), d.clone()));
+                    }
+                }
+                if button(ui, "", tr("Użyj", "Use"), IVORY).clicked() {
+                    take = Some(v.clone());
+                }
+            });
+        }
+        let older = self.on_server(ui);
+        if take.is_none() && drop.is_none() && older.is_none() || (older.is_none() && self.busy()) {
+            return;
+        }
+        if updates::shelf(&self.shelf).loading.is_some() || self.work.is_some() || self.preparing.is_some() || self.full.is_some() {
+            self.tell(tr("Poczekaj, aż Fortuna skończy to, co robi", "Wait until Fortuna has finished what it is doing"), SUN);
+            return;
+        }
+        if let (Some(r), Some(s)) = (older, self.server.clone()) {
+            let ctx = ui.ctx().clone();
+            updates::take_older(s, r, self.root.clone(), self.shelf.clone(), move || ctx.request_repaint());
+            return;
+        }
+        let end = match (take, drop) {
+            (Some(v), _) => match v.place {
+                versions::Place::Folder(d) => versions::switch(&self.root, &d).map(|()| format!("{} {}", tr("Gra ruszy na wersji", "The game will start with"), v.name)),
+                // (Brought as any other part; the one in use is kept.)
+                _ => {
+                    let ctx = ui.ctx().clone();
+                    let list = self.parts.iter().filter(|p| p.id == "layer").cloned().collect();
+                    self.bring(list, &ctx);
+                    return;
+                }
+            },
+            (_, Some((name, d))) => mods::bin(&d).map(|()| format!("{}: {name}", tr("W koszu", "In the bin"))),
+            _ => return,
+        };
+        self.version = game::version(&self.root);
+        self.versions = versions::look(&self.root, &self.pack);
+        self.parts = parts::look(&self.root, &self.machine, &self.pack);
+        match end {
+            Ok(words) => self.tell(words, PALM),
+            Err(e) => self.tell(format!("{}: {e}", tr("Wersja bez zmian", "The version was not changed")), CORAL),
+        }
+    }
+
+    /// The releases on the server that are not on this PC; gives back the one
+    /// to bring.
+    fn on_server(&mut self, ui: &mut Ui) -> Option<updates::Release> {
+        let server = self.server.clone().filter(|_| updates::wanted())?;
+        let over = updates::shelf(&self.shelf).over.take();
+        if let Some(end) = over {
+            self.versions = versions::look(&self.root, &self.pack);
+            match end {
+                Ok(v) => self.tell(format!("{v}: {}", tr("jest na dysku, możesz jej użyć", "on the disk, ready to use")), PALM),
+                Err(e) => self.tell(format!("{} {e}", tr("Nie udało się pobrać.", "It did not come through.")), CORAL),
+            }
+        }
+        let j = updates::shelf(&self.shelf).clone();
+        let ctx = ui.ctx().clone();
+        let mut ask = !j.asked && self.shot.is_none() && self.cfg.updates != "0";
+        ui.add_space(24.0);
+        section(ui, tr("Inne wydania do pobrania", "Other releases to download"));
+        let list: Vec<_> = j.list.iter().filter(|r| !self.versions.iter().any(|v| v.name == r.version)).collect();
+        let mut take = None;
+        let words = if j.asking || ask {
+            tr("Pytam serwer o listę…", "Asking the server for the list…")
+        } else if j.failed.is_some() {
+            tr("Serwer nie podał listy wydań.", "The server gave no list of releases.")
+        } else if !j.asked {
+            tr("Lista starszych wydań jest na serwerze autora.", "The list of older releases is on the maker's server.")
+        } else if list.is_empty() {
+            tr("Masz już wszystkie wydania z serwera.", "You have every release of the server.")
+        } else {
+            tr("Pobrana wersja dołączy do listy wyżej. Sama Fortuna się nie zmieni.", "A version you download joins the list above. Fortuna itself does not change.")
+        };
+        ui.label(RichText::new(words).font(text(14.0)).color(HAZE));
+        ui.add_space(12.0);
+        for r in list {
+            let coming = j.loading.as_ref().is_some_and(|l| l.made == r.made);
+            let about = if coming {
+                format!("{} {} {} {}", tr("Pobrano", "Downloaded"), megabytes(j.done), tr("z", "of"), megabytes(r.size))
+            } else {
+                let first: String = r.notes.lines().next().unwrap_or("").chars().take(80).collect();
+                [game::when(r.made), first].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join("  ·  ")
+            };
+            item_row(ui, ("release", r.made), "\u{E896}", HAZE, &r.version, &about, 230.0, |ui| {
+                if coming {
+                    let (at, _) = ui.allocate_exact_size(vec2(200.0, 7.0), Sense::hover());
+                    bar(ui.painter(), at, j.done as f32 / r.size.max(1) as f32);
+                } else if j.loading.is_none() && button(ui, "", &format!("{} {}", tr("Pobierz", "Get"), megabytes(r.size)), IVORY).on_hover_text(&r.notes).clicked() {
+                    take = Some(r.clone());
+                }
+            });
+        }
+        if !ask && !j.asking && (j.failed.is_some() || !j.asked) {
+            ask = button(ui, "\u{E72C}", tr("Sprawdź", "Check"), IVORY).clicked();
+        }
+        if ask {
+            updates::look_all(server, self.shelf.clone(), move || ctx.request_repaint());
+        }
+        take
+    }
+
     // ---- saves -----------------------------------------------------------
 
     fn find_saves(&mut self, ctx: &Context) {
@@ -2435,6 +2674,9 @@ fn mark() -> IconData {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--page-file") {
+        std::process::exit(i32::from(!game::write_paging()));
+    }
     let given = args.iter().position(|a| a == "--root").and_then(|i| args.get(i + 1)).map(PathBuf::from);
     let root = game::root(given);
     if let Some(end) = parts::quiet(&args, &root) {

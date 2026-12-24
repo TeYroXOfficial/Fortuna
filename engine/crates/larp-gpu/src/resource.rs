@@ -2639,9 +2639,10 @@ fn host_texture(
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
-        // many as given; the out pointer is ours.
-        let made = unsafe {
-            if let Some(device) = device {
+        // many as given; the out pointer is ours. (Out of memory, the rescue
+        // takes only `crate::heaps`' locks.)
+        let made = crate::rescue::once_more("a texture", || unsafe {
+            if let Some(device) = &device {
                 device.CreateCommittedResource3(
                     &heap, heap_flags.get(), &desc1, D3D12_BARRIER_LAYOUT(state as i32),
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
@@ -2654,7 +2655,7 @@ fn host_texture(
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()), &mut texture,
                 )
             }
-        };
+        });
         made.map(|()| texture)
     };
     let mut made = make(&casts);
@@ -2819,6 +2820,7 @@ fn new_resource(
 
 impl Drop for Resource {
     fn drop(&mut self) {
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         // Out of the table of textures first: whoever looks at the ones in
         // it does so under its lock.
         if self.desc.dimension != BUFFER {

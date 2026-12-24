@@ -190,26 +190,29 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(allocator.block);
-    // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
-    let made = unsafe {
-        larp_d3d12ma_texture(
-            allocator.raw,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow.into(),
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
-    };
+    let made = crate::rescue::once_more("a placed texture", || {
+        // SAFETY: the allocator and the device are live; `desc` is a whole
+        // description the caller holds; the out pointers are ours.
+        unsafe {
+            larp_d3d12ma_texture(
+                allocator.raw,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        }
+        .ok()
+    });
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
-                error = %windows::core::Error::from(made),
+                error = ?made.err(),
                 bytes,
                 "placed textures: a host texture could not be placed in a heap: none is made (said once)"
             );

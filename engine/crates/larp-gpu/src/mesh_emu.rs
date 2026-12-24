@@ -10,10 +10,12 @@
 //!    dispatches).
 
 mod record;
+#[cfg(test)]
+mod sync_bench;
 
 use record::{PrepBindings, unchanged_extra};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Lightweight per-interval counters for `LARP_LOG=info` profiling.
 pub(crate) static STAT_DIRECT_BATCH: AtomicU64 = AtomicU64::new(0);
@@ -27,12 +29,59 @@ pub(crate) static STAT_DIRECT_GROUPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_DIRECT_VERTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_DIRECT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_INDIRECT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FAST_WIDE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FAST_WIDE_CAP_MISS: AtomicU64 = AtomicU64::new(0);
 static STAT_INDEXED_UNPACK: AtomicU64 = AtomicU64::new(0);
 static STAT_PREP_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static STAT_SCOPED_BARRIERS: AtomicU64 = AtomicU64::new(0);
 static STAT_GLOBAL_BARRIERS: AtomicU64 = AtomicU64::new(0);
 static STAT_PREP_ROOT_ELIDED: AtomicU64 = AtomicU64::new(0);
 static STAT_EXTRA_ROOT_ELIDED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_ARENA_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static STAT_ARENA_SPANS: AtomicU64 = AtomicU64::new(0);
+static STAT_OVERLAPS: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostics (`LARP_MESH_COUNT=1`): how many of the indirect draws had groups, and which calls
+/// ended the batches.
+pub(crate) fn counting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_COUNT").is_some_and(|v| v == "1"))
+}
+
+/// Of the table of high-water marks, the three last words when [`counting`]: draws without groups,
+/// draws with, groups. They only grow, as the table is never cleared.
+const COUNTED: usize = MAX_EMU_PIPELINES - 4;
+static LAST_COUNTED: Mutex<[u32; 3]> = Mutex::new([0; 3]);
+static ENDS: Mutex<std::collections::BTreeMap<(&'static str, u32), [u64; 2]>> = Mutex::new(std::collections::BTreeMap::new());
+static SIZES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A batch of `draws` ended by the call at `by`.
+#[cold]
+pub(crate) fn count_end(by: &'static std::panic::Location<'static>, draws: usize) {
+    let mut ends = ENDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = ends.entry((by.file(), by.line())).or_default();
+    e[0] += 1;
+    e[1] += draws as u64;
+    let size = match draws { 0..=4 => 0, 5..=16 => 1, 17..=32 => 2, 33..=63 => 3, _ => 4 };
+    SIZES[size].fetch_add(1, Ordering::Relaxed);
+}
+
+fn report_counted(frames: f64) {
+    let now: [u32; 3] = std::array::from_fn(|i| PIPELINE_HWM[COUNTED + i].load(Ordering::Relaxed));
+    let mut last = LAST_COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n: [f64; 3] = std::array::from_fn(|i| f64::from(now[i].wrapping_sub(last[i])) / frames);
+    *last = now;
+    drop(last);
+    let mut ends: Vec<_> = std::mem::take(&mut *ENDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_iter().collect();
+    ends.sort_by_key(|e| std::cmp::Reverse(e.1[0]));
+    let ends: Vec<String> = ends.iter().take(14).map(|((file, line), [n, draws])| {
+        let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        format!("{file}:{line} {:.0}x{:.0}", *n as f64 / frames, *draws as f64 / *n as f64)
+    }).collect();
+    let sizes: Vec<String> = SIZES.iter().map(|s| format!("{:.0}", s.swap(0, Ordering::Relaxed) as f64 / frames)).collect();
+    tracing::info!("mesh_emu/count: empty={:.0} full={:.0} groups={:.0}; batches of 1-4/5-16/17-32/33-63/64: {}; ended by (times x draws): {}",
+        n[0], n[1], n[2], sizes.join("/"), ends.join(", "));
+}
 
 /// Logs per-frame mesh emulation breakdown alongside `host.rs`'s 5s FPS summary.
 pub(crate) fn report(frames: f64) {
@@ -50,18 +99,38 @@ pub(crate) fn report(frames: f64) {
     let dv = STAT_DIRECT_VERTS.swap(0, Ordering::Relaxed);
     let fd = STAT_FAST_DIRECT.swap(0, Ordering::Relaxed);
     let fi_fast = STAT_FAST_INDIRECT.swap(0, Ordering::Relaxed);
+    let fast_wide = STAT_FAST_WIDE.swap(0, Ordering::Relaxed);
+    let fast_wide_cap_miss = STAT_FAST_WIDE_CAP_MISS.swap(0, Ordering::Relaxed);
     let indexed = STAT_INDEXED_UNPACK.swap(0, Ordering::Relaxed);
     let prep_skipped = STAT_PREP_SKIPPED.swap(0, Ordering::Relaxed);
     let scoped = STAT_SCOPED_BARRIERS.swap(0, Ordering::Relaxed);
     let global = STAT_GLOBAL_BARRIERS.swap(0, Ordering::Relaxed);
     let prep_root = STAT_PREP_ROOT_ELIDED.swap(0, Ordering::Relaxed);
     let extra_root = STAT_EXTRA_ROOT_ELIDED.swap(0, Ordering::Relaxed);
+    let arena_ovf = STAT_ARENA_OVERFLOW.swap(0, Ordering::Relaxed);
+    let arena_spans = STAT_ARENA_SPANS.swap(0, Ordering::Relaxed);
+    let overlaps = STAT_OVERLAPS.swap(0, Ordering::Relaxed);
     if db + di + ib + ii + sk + fl == 0 {
         return;
     }
+    let active = (NEXT_EMU_ID.load(Ordering::Relaxed) as usize).min(MAX_EMU_PIPELINES);
+    let mut hwm_seen = 0u32;
+    let mut hwm_wide = 0u32;
+    let mut hwm_max = 0u32;
+    for slot in &PIPELINE_HWM[..active] {
+        let v = slot.load(Ordering::Relaxed);
+        if v > 0 {
+            hwm_seen += 1;
+            if v > 1024 { hwm_wide += 1; }
+            if v > hwm_max { hwm_max = v; }
+        }
+    }
     let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
+    if counting() {
+        report_counted(frames);
+    }
     tracing::info!(
-        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0}, indexed_unpack={:.0}, prep_skipped={:.0}, scoped_barriers={:.0}, global_barriers={:.0}, prep_root_elided={:.0}, extra_root_elided={:.0}",
+        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}, arena_ovf={:.0}, arena_span={:.0}, overlap={:.0}), hwm_seen={} (gt1k={}, max={}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0}, fast_wide={:.2}, fast_wide_cap_miss={:.2}, indexed_unpack={:.0}, prep_skipped={:.0}, scoped_barriers={:.0}, global_barriers={:.0}, prep_root_elided={:.0}, extra_root_elided={:.0}",
         (db + di) as f64 / frames,
         db as f64 / frames,
         di as f64 / frames,
@@ -70,11 +139,19 @@ pub(crate) fn report(frames: f64) {
         ii as f64 / frames,
         fl as f64 / frames,
         avg_batch,
+        arena_ovf as f64 / frames,
+        arena_spans as f64 / frames,
+        overlaps as f64 / frames,
+        hwm_seen,
+        hwm_wide,
+        hwm_max,
         sk as f64 / frames,
         dg as f64 / frames,
         (dv as f64 / frames) / 1_000_000.0,
         fd as f64 / frames,
         fi_fast as f64 / frames,
+        fast_wide as f64 / frames,
+        fast_wide_cap_miss as f64 / frames,
         indexed as f64 / frames,
         prep_skipped as f64 / frames,
         scoped as f64 / frames,
@@ -92,9 +169,6 @@ use crate::host::{Host, host};
 
 /// Maximum number of output buffer slots in the ring.
 pub(crate) const RING: usize = 64;
-
-/// Fallback per-slot sizes for the intermediate vertex/primitive output buffer.
-const OUTPUT_FALLBACK_SIZES: &[u64] = &[8 << 20, 4 << 20, 2 << 20];
 
 /// Maximum number of mesh groups tracked in `slot_map` per indirect batch.
 pub(crate) const MAX_GROUP_CAP: u32 = 4096;
@@ -120,11 +194,55 @@ pub(crate) const COMPACT_READ_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STAT
 /// Fallback per-slot sizes for the compacted index buffer (`Slot::compact`).
 const COMPACT_FALLBACK_SIZES: &[u64] = &[2 << 20, 1 << 20, 512 << 10];
 
-/// One set of intermediate GPU buffers used by an emulated mesh draw.
-pub(crate) struct Slot {
-    pub(crate) index: usize,
+/// Maximum number of rotating output arenas (must fit in a `u8` bitmask).
+pub(crate) const ARENA_COUNT: usize = 8;
+
+/// Stride per slot inside `Arena::indirect` (`64 * 64 = 4096` bytes total per arena).
+pub(crate) const ARENA_INDIRECT_STRIDE: u64 = 64;
+
+/// Byte alignment for each bump-allocated draw slice inside an output arena.
+pub(crate) const ARENA_ALIGN: u64 = 256;
+
+/// Maximum number of emulated mesh pipelines tracked in the GPU high-water mark table.
+pub(crate) const MAX_EMU_PIPELINES: usize = 16384;
+
+/// Byte size of the GPU high-water mark table (`MAX_EMU_PIPELINES * u32`).
+const HWM_BYTES: u64 = (MAX_EMU_PIPELINES * 4) as u64;
+
+static NEXT_EMU_ID: AtomicU32 = AtomicU32::new(1);
+static PIPELINE_HWM: [AtomicU32; MAX_EMU_PIPELINES] = [const { AtomicU32::new(0) }; MAX_EMU_PIPELINES];
+
+pub(crate) fn alloc_emu_id() -> u32 {
+    let id = NEXT_EMU_ID.fetch_add(1, Ordering::Relaxed);
+    id.min((MAX_EMU_PIPELINES - 1) as u32)
+}
+
+pub(crate) fn adaptive_wide_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_MESH_ADAPTIVE").as_deref(), Ok("0" | "false" | "off")))
+}
+
+#[inline]
+pub(crate) fn align_arena(bytes: u64) -> u64 {
+    bytes.max(ARENA_ALIGN).next_multiple_of(ARENA_ALIGN)
+}
+
+#[inline]
+pub(crate) fn direct_bytes(groups: u32, group_bytes: u32) -> u64 {
+    align_arena(u64::from(groups).saturating_mul(u64::from(group_bytes)))
+}
+
+/// One large rotating output+indirect buffer pair shared by all draws in a batch.
+pub(crate) struct Arena {
     pub(crate) output: ID3D12Resource,
     pub(crate) output_va: u64,
+    pub(crate) indirect: ID3D12Resource,
+    pub(crate) indirect_va: u64,
+}
+
+/// One set of per-draw indirect/compact GPU buffers used by an emulated mesh draw.
+pub(crate) struct Slot {
+    pub(crate) index: usize,
     pub(crate) indirect: ID3D12Resource,
     pub(crate) indirect_va: u64,
     pub(crate) slot_map: ID3D12Resource,
@@ -135,10 +253,20 @@ pub(crate) struct Slot {
 
 /// Shared host-side resources for emulated mesh shader execution.
 pub(crate) struct Buffers {
+    pub(crate) arenas: Vec<Arena>,
+    pub(crate) arena_bytes: u64,
+    pub(crate) next_arena: AtomicUsize,
     pub(crate) slots: Vec<Slot>,
     pub(crate) next: AtomicUsize,
     pub(crate) output_bytes: u64,
     pub(crate) compact_bytes: u64,
+    pub(crate) hwm_gpu: ID3D12Resource,
+    pub(crate) hwm_gpu_va: u64,
+    pub(crate) hwm_readback: [ID3D12Resource; 2],
+    hwm_ptrs: [*const u32; 2],
+    hwm_fences: [AtomicU64; 2],
+    hwm_copy_due: AtomicU8,
+    hwm_next_slot: AtomicU8,
     pub(crate) prep_root: ID3D12RootSignature,
     pub(crate) prep_pso: ID3D12PipelineState,
     pub(crate) prep_fast_root: ID3D12RootSignature,
@@ -163,6 +291,19 @@ unsafe impl Send for Buffers {}
 unsafe impl Sync for Buffers {}
 
 impl Buffers {
+    /// Selects the next rotating output arena index.
+    pub(crate) fn next_arena(&self) -> usize {
+        self.next_arena.fetch_add(1, Ordering::Relaxed) % self.arenas.len()
+    }
+
+    pub(crate) fn arena_count(&self) -> usize {
+        self.arenas.len()
+    }
+
+    pub(crate) fn arena(&self, i: usize) -> &Arena {
+        &self.arenas[i]
+    }
+
     /// Selects the next ring slot.
     pub(crate) fn next_slot(&self) -> &Slot {
         let i = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
@@ -190,8 +331,9 @@ impl Buffers {
         &self.slots[i]
     }
 
-    /// Maximum number of mesh threadgroups that fit into `slot.output` for a
-    /// shader whose per-group slice is `group_bytes` bytes.
+    /// Maximum number of mesh threadgroups that fit into one draw's baseline
+    /// output slice (`8 MiB` unless overridden) for a shader whose per-group
+    /// slice is `group_bytes` bytes. Used by `slot_map` paths (`<= MAX_GROUP_CAP`).
     pub(crate) fn group_cap(&self, group_bytes: u32) -> u32 {
         let limit = *GROUP_CAP.get_or_init(|| {
             std::env::var("LARP_MESH_EMU_GROUP_CAP").ok()
@@ -200,13 +342,115 @@ impl Buffers {
                 .unwrap_or(MAX_GROUP_CAP)
                 .min(MAX_GROUP_CAP)
         });
-        bounded_group_cap(self.output_bytes, group_bytes, limit)
+        let bytes = self.output_bytes.min(8 << 20);
+        bounded_group_cap(bytes, group_bytes, limit)
+    }
+
+    /// Adaptive single-dispatch `(group_cap, reserved_bytes)` for `single_fast`
+    /// indirect draws using GPU high-water mark feedback. Gives small pipelines
+    /// compact arena slices (256 KiB–2 MiB) so batches stay full while giving
+    /// large pipelines full 32 MiB (4x wide) single-dispatch anti-flicker coverage.
+    pub(crate) fn indirect_single_budget(&self, emu_id: u32, group_bytes: u32) -> (u32, u64) {
+        let hwm = if adaptive_wide_enabled() && (emu_id as usize) < MAX_EMU_PIPELINES {
+            PIPELINE_HWM[emu_id as usize].load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        adaptive_indirect_budget(self.output_bytes, group_bytes, hwm, adaptive_wide_enabled())
+    }
+
+    pub(crate) fn claim_hwm_copy(&self) -> Option<u8> {
+        let cur = self.hwm_copy_due.load(Ordering::Relaxed);
+        if cur == u8::MAX {
+            return None;
+        }
+        self.hwm_copy_due
+            .compare_exchange(cur, u8::MAX, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+    }
+
+    pub(crate) fn mark_hwm_copied(&self, slot: u8, fence: u64) {
+        if (slot as usize) < 2 {
+            self.hwm_fences[slot as usize].store(fence, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn poll_hwm(&self, completed: u64) {
+        if !adaptive_wide_enabled() {
+            return;
+        }
+        let active = (NEXT_EMU_ID.load(Ordering::Relaxed) as usize).min(MAX_EMU_PIPELINES);
+        for s in 0..2 {
+            let f = self.hwm_fences[s].load(Ordering::Acquire);
+            if f != 0 && completed >= f {
+                // SAFETY: `hwm_ptrs[s]` is persistently mapped for `MAX_EMU_PIPELINES` u32s
+                // and the GPU copy for this slot completed before `completed`.
+                let slice = unsafe { std::slice::from_raw_parts(self.hwm_ptrs[s], active) };
+                for (id, &val) in slice.iter().enumerate() {
+                    if val != 0 {
+                        PIPELINE_HWM[id].fetch_max(val, Ordering::Relaxed);
+                    }
+                }
+                if counting() {
+                    // SAFETY: as above; the table's last words.
+                    let last = unsafe { std::slice::from_raw_parts(self.hwm_ptrs[s].add(COUNTED), 3) };
+                    for (i, &v) in last.iter().enumerate() {
+                        PIPELINE_HWM[COUNTED + i].fetch_max(v, Ordering::Relaxed);
+                    }
+                }
+                self.hwm_fences[s].store(0, Ordering::Release);
+            }
+        }
+        // Request one new async copy if none is queued and a readback slot is free.
+        if self.hwm_copy_due.load(Ordering::Relaxed) == u8::MAX {
+            let s = self.hwm_next_slot.load(Ordering::Relaxed) & 1;
+            if self.hwm_fences[s as usize].load(Ordering::Acquire) == 0 {
+                self.hwm_next_slot.store(s ^ 1, Ordering::Relaxed);
+                let _ = self.hwm_copy_due.compare_exchange(u8::MAX, s, Ordering::AcqRel, Ordering::Relaxed);
+            }
+        }
     }
 
     pub(crate) fn fast_group_cap(&self, info: &larp_shader::emit::MeshEmu) -> u32 {
-        fast_index_capacity(self.compact_bytes, info.max_primitives, self.group_cap(info.fast_group_bytes()))
+        // Keep ordinary fast-path dispatch sizing unchanged when the wide
+        // experiment has a larger backing allocation.
+        fast_index_capacity(self.compact_bytes.min(COMPACT_FALLBACK_SIZES[0]),
+            info.max_primitives, self.group_cap(info.fast_group_bytes()))
     }
 
+}
+
+pub(crate) fn adaptive_indirect_budget(
+    max_output_bytes: u64,
+    group_bytes: u32,
+    hwm: u32,
+    adaptive: bool,
+) -> (u32, u64) {
+    if group_bytes == 0 || max_output_bytes == 0 {
+        return (0, ARENA_ALIGN);
+    }
+    let gb = u64::from(group_bytes);
+    let max_cap = (max_output_bytes / gb).min(u64::from(MAX_GROUP_CAP * 4)).max(1) as u32;
+    if !adaptive {
+        let base_bytes = max_output_bytes.min(8 << 20);
+        let cap = (base_bytes / gb).min(u64::from(MAX_GROUP_CAP)).max(1) as u32;
+        return (cap, align_arena(u64::from(cap) * gb));
+    }
+    let target_bytes = if hwm == 0 {
+        // Unseen pipeline on frame 1: start at 2 MiB so batches stay full while
+        // still giving generous initial headroom before the first GPU readback.
+        (2 << 20).min(max_output_bytes)
+    } else {
+        // Observed GPU high-water mark: 1.25x headroom (at least +32 groups),
+        // rounded up to 64 KiB within [128 KiB, max_output_bytes (32 MiB)].
+        // Avoids next_power_of_two() 2x-4x arena bloat so batches never overflow.
+        let headroom = hwm.saturating_add((hwm / 4).max(32));
+        let raw = u64::from(headroom).saturating_mul(gb);
+        raw.next_multiple_of(64 << 10).clamp(128 << 10, max_output_bytes)
+    };
+    let cap = (target_bytes / gb).min(u64::from(max_cap)).max(1) as u32;
+    let reserve = align_arena(u64::from(cap).saturating_mul(gb)).min(max_output_bytes);
+    (cap, reserve)
 }
 
 fn bounded_group_cap(output_bytes: u64, group_bytes: u32, limit: u32) -> u32 {
@@ -388,9 +632,14 @@ fn apply_om(list: &crate::host::HostList, changes: &[OmChange]) {
 
 pub(crate) struct PendingMeshDraw {
     pub(crate) slot_index: usize,
+    pub(crate) arena_index: usize,
+    pub(crate) output_va: u64,
+    pub(crate) output_bytes: u64,
+    pub(crate) emu_id: u32,
     /// Non-zero for direct `DispatchMesh` (skips `PREP_FAST` and `slot.indirect`);
     /// 0 for `single_fast` indirect mesh dispatches.
     pub(crate) direct_groups: u32,
+    /// First group for both mesh execution and indirect argument preparation.
     pub(crate) direct_base: u32,
     pub(crate) args_base: u64,
     pub(crate) args_resource: Option<ID3D12Resource>,
@@ -431,9 +680,27 @@ pub(crate) fn note_dred(list: &crate::host::HostList, what: impl FnOnce() -> Str
     list.note_op(what);
 }
 
-pub(crate) fn split_indirect_asked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MESH_INDIRECT_SPLIT").is_some_and(|v| v == "1"))
+fn chunk_limit(value: Option<&str>) -> usize {
+    match value {
+        Some("1") => 65535, // Original full-range diagnostic.
+        Some("2") => 2,
+        Some("4") => 4,
+        _ => 1,
+    }
+}
+
+pub(crate) fn indirect_chunk_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| chunk_limit(std::env::var("LARP_MESH_INDIRECT_SPLIT").ok().as_deref()))
+}
+
+#[test]
+fn bounded_mesh_chunks() {
+    for (value, expected) in [(None, 1), (Some("0"), 1), (Some("1"), 16),
+                              (Some("2"), 2), (Some("4"), 4), (Some("bad"), 1)] {
+        let bases = indirect_chunk_bases(4096, true).take(chunk_limit(value));
+        assert!(bases.eq((0..expected).map(|i| i * 4096)));
+    }
 }
 
 pub(crate) fn indirect_chunk_bases(cap: u32, split: bool) -> impl Iterator<Item = u32> {
@@ -502,6 +769,89 @@ pub(crate) fn pipeline_profile_enabled() -> bool {
 pub(crate) fn scoped_barriers_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("LARP_MESH_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
+}
+
+/// Off with `LARP_MESH_ARENA_SPAN=0`: a full arena ends the batch, as before.
+fn arena_span_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_ARENA_SPAN").is_none_or(|v| v != "0"))
+}
+
+/// With `LARP_MESH_ARGS_WAIT=1` every batch waits for the unordered writes before it, as before.
+pub(crate) fn args_wait_always() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_ARGS_WAIT").is_some_and(|v| v == "1"))
+        || crate::ab::old(crate::ab::Part::Wait)
+}
+
+/// How many arenas a batch may write: some stay for the next one where it may overlap this one.
+fn batch_arenas(bufs: &Buffers) -> usize {
+    if overlap_fits(bufs) { most_overlapping(bufs) } else { bufs.arena_count() }
+}
+
+fn most_overlapping(bufs: &Buffers) -> usize {
+    bufs.arena_count() - (bufs.arena_count() / 4).max(1)
+}
+
+/// Whether a batch that writes `used` may overlap the next one: that needs an arena besides.
+pub(crate) fn may_overlap(bufs: &Buffers, used: u8) -> bool {
+    overlap_fits(bufs) && used.count_ones() as usize <= most_overlapping(bufs)
+}
+
+/// The first arena of those a batch writes (`used`) that has `needed` bytes left.
+pub(crate) fn arena_with_room(cursors: &[u64; ARENA_COUNT], used: u8, needed: u64, size: u64) -> Option<usize> {
+    (0..ARENA_COUNT).find(|&i| used & (1 << i) != 0 && cursors[i].saturating_add(needed) <= size)
+}
+
+#[cfg(test)]
+#[test]
+fn a_draw_goes_where_room_is_left() {
+    let mut cursors = [0; ARENA_COUNT];
+    cursors[1] = 90;
+    cursors[4] = 40;
+    assert_eq!(arena_with_room(&cursors, 0b10010, 10, 100), Some(1));
+    assert_eq!(arena_with_room(&cursors, 0b10010, 11, 100), Some(4));
+    assert_eq!(arena_with_room(&cursors, 0b10010, 61, 100), None);
+    assert_eq!(arena_with_room(&cursors, 0, 1, 100), None);
+}
+
+/// The arena a batch starts in: none of `avoid`, those the batch before it writes.
+pub(crate) fn batch_first_arena(bufs: &Buffers, avoid: u8) -> usize {
+    let wish = bufs.next_arena();
+    if avoid & (1 << wish) == 0 { wish } else { next_unused_arena(wish, avoid, bufs.arena_count()).unwrap_or(wish) }
+}
+
+/// The arena a batch goes on in when `current` is full: the next one it does not write yet
+/// (`used`, a bit each).
+/// `avoid`: as in [`batch_first_arena`].
+pub(crate) fn batch_next_arena(bufs: &Buffers, current: usize, used: u8, avoid: u8) -> Option<usize> {
+    if !arena_span_enabled() || used.count_ones() as usize >= batch_arenas(bufs) {
+        return None;
+    }
+    let next = next_unused_arena(current, used | avoid, bufs.arena_count())?;
+    STAT_ARENA_SPANS.fetch_add(1, Ordering::Relaxed);
+    Some(next)
+}
+
+fn next_unused_arena(current: usize, used: u8, count: usize) -> Option<usize> {
+    (1..count).map(|k| (current + k) % count).find(|&i| used & (1 << i) == 0)
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_never_returns_to_an_arena_it_writes() {
+    for count in 1..=ARENA_COUNT {
+        for start in 0..count {
+            let (mut at, mut used, mut seen) = (start, 1u8 << start, 1);
+            while let Some(next) = next_unused_arena(at, used, count) {
+                assert!(next < count && used & (1 << next) == 0);
+                at = next;
+                used |= 1 << next;
+                seen += 1;
+            }
+            assert_eq!(seen, count);
+        }
+    }
 }
 
 fn batch_args_barrier(list: &ID3D12GraphicsCommandList, items: &[PendingMeshDraw]) {
@@ -604,6 +954,11 @@ pub(crate) fn fast_enabled() -> bool {
     })
 }
 
+pub(crate) fn fast_wide_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_FAST_WIDE").is_none_or(|v| v == "1"))
+}
+
 pub(crate) fn fast_requires_minimal() -> bool {
     std::env::var_os("LARP_MESH_FAST").is_none()
 }
@@ -631,6 +986,42 @@ pub(crate) fn safe_indirect_count(available: u64, stride: u32, max: u32, offset:
 
 pub(crate) fn indirect_fast_cap(baseline: u32, fast: u32) -> Option<u32> {
     (baseline != 0 && fast >= baseline).then_some(fast)
+}
+
+/// Reuse the existing one-dispatch VS-recompute path only when it covers
+/// exactly the same group range as the ordinary wide batch. A smaller
+/// index or output buffer would otherwise silently drop visible geometry.
+pub(crate) fn wide_fast_cap(
+    indices_only: bool,
+    paired_groups: u32,
+    paired_dispatches: usize,
+    fast_cap: u32,
+) -> Option<u32> {
+    (indices_only && paired_dispatches == 1 && paired_groups != 0 && fast_cap >= paired_groups)
+        .then_some(paired_groups)
+}
+
+// The original fast cap models one narrow chunk. A wide draw is already
+// restricted by paired_chunks to the exact baseline range and one X dispatch;
+// use the actual slot bounds instead of also imposing that narrow cap.
+pub(crate) fn wide_fast_storage_cap(
+    output_bytes: u64,
+    index_bytes: u64,
+    group_bytes: u32,
+    max_primitives: u32,
+) -> u32 {
+    let Some(output_groups) = output_bytes.checked_div(u64::from(group_bytes)) else {
+        return 0;
+    };
+    fast_index_capacity(index_bytes, max_primitives, output_groups.min(65_535) as u32)
+}
+
+fn wide_fast_index_pool_size(wide_fast: bool, output_bytes: u64, baseline: u64) -> u64 {
+    if wide_fast && output_bytes == 32 << 20 {
+        baseline.max(8 << 20)
+    } else {
+        baseline
+    }
 }
 
 pub(crate) fn fast_index_capacity(bytes: u64, max_primitives: u32, cap: u32) -> u32 {
@@ -727,9 +1118,7 @@ pub(crate) fn flush_batch(
         return;
     };
     let l = &list.list;
-    let delta = root_delta_enabled();
     let mut prep_root_elided = 0u64;
-    let mut extra_root_elided = 0u64;
     let legacy_available = bufs.prep_compact.is_some() && bufs.compact.is_some();
     let ordered_available = bufs.ordered_index.is_some();
     let (output, indirect_source, ordered_mask, compact, indirect) =
@@ -747,36 +1136,49 @@ pub(crate) fn flush_batch(
     let has_compact_prep = compact & indirect != 0;
     let ordered = |item: &PendingMeshDraw| ordered_mask & (1u64 << item.slot_index) != 0;
     let indexed_draw = |item: &PendingMeshDraw| compact & (1u64 << item.slot_index) != 0;
-    let needs_prep = |item: &PendingMeshDraw| indirect & (1u64 << item.slot_index) != 0;
     let needs_compact_prep = |item: &PendingMeshDraw| (compact & indirect) & (1u64 << item.slot_index) != 0;
-    let [out_before_mask, ind_before_mask, compact_before_mask] =
-        list.mesh_batch_states(output, indirect, compact);
+    let arena_index = items[0].arena_index;
+    let arena = bufs.arena(arena_index);
+    let needs_any_prep = indirect != 0;
+    // The arguments of the whole batch lie in its first arena, a place a slot; its outputs may
+    // go on into others.
+    let outputs = items.iter().fold(0u8, |m, item| m | 1 << item.arena_index);
+    let (arenas_before_srv, arena_ind_before_arg, compact_before_mask, hwm_before_uav) =
+        list.mesh_batch_states(arena_index, outputs, needs_any_prep, compact, has_indirect);
+    let output_arenas = || (0..bufs.arena_count()).filter(|i| outputs & (1 << i) != 0);
+    let args_wait = has_indirect && list.mesh_emu_args_wait();
     if use_compact {
         STAT_PREP_SKIPPED.fetch_add((output & !indirect).count_ones() as u64, Ordering::Relaxed);
     }
 
-    // Phase 0 + 1: Transition `indirect` (and `compact` when enabled) to UAV so Phase 1
+    // Phase 0 + 1: Transition `arena.indirect` (and `compact` when enabled) to UAV so Phase 1
     // overlaps with the previous batch's graphics draws draining from `output`.
     let mut pre_cs_buf = MeshTransitions::new();
     crate::cardzones::own(list, "mesh emulation prepare");
 
     if use_compact {
         let mut to_prep_uav = MeshTransitions::new();
-        for item in items.iter().filter(|item| needs_prep(item) || indexed_draw(item)) {
+        if has_indirect && !hwm_before_uav && to_prep_uav.len() < RING * 2 {
+            to_prep_uav.push(
+                &bufs.hwm_gpu,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+        }
+        if needs_any_prep && to_prep_uav.len() < RING * 2 {
+            let ind_before = if arena_ind_before_arg {
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+            } else {
+                D3D12_RESOURCE_STATE_COMMON
+            };
+            to_prep_uav.push(
+                &arena.indirect,
+                ind_before,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+        }
+        for item in items.iter().filter(|item| indexed_draw(item)) {
             let slot = bufs.slot(item.slot_index);
-            if needs_prep(item) {
-                let ind_before = batch_before(ind_before_mask, item.slot_index, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-                if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && to_prep_uav.len() < RING * 2 {
-                    to_prep_uav.push(
-                        &slot.indirect,
-                        ind_before,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    );
-                }
-            }
-            if !indexed_draw(item) {
-                continue;
-            }
             let comp_before = batch_before(compact_before_mask, item.slot_index, D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
             if comp_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && to_prep_uav.len() < RING * 2 {
                 to_prep_uav.push(
@@ -787,11 +1189,11 @@ pub(crate) fn flush_batch(
             }
         }
         to_prep_uav.record(l);
-        if has_indirect {
+        if args_wait {
             batch_args_barrier(l, items);
         }
 
-        // Phase 1: Initialize `compact` header (and `indirect` for indirect draws) in ONE PSO bind.
+        // Phase 1: Initialize `compact` header (and `arena.indirect` for indirect draws) in ONE PSO bind.
         if has_compact_prep {
             unsafe {
                 let (root, pso) = bufs.prep_compact.as_ref().unwrap();
@@ -800,6 +1202,7 @@ pub(crate) fn flush_batch(
                 let mut bindings = PrepBindings::<4>::new();
                 for item in items.iter().filter(|item| needs_compact_prep(item)) {
                     let slot = bufs.slot(item.slot_index);
+                    let ind_va = arena.indirect_va + (item.slot_index as u64) * ARENA_INDIRECT_STRIDE;
                     let consts: [u32; 4] = [
                         item.cap,
                         item.max_primitives,
@@ -808,11 +1211,11 @@ pub(crate) fn flush_batch(
                     ];
                     let source = if item.direct_groups == 0 { item.args_base } else { bufs.dummy_srv_va };
                     prep_root_elided += bind_prep(l, &mut bindings, consts, 4, source);
-                    l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+                    l.SetComputeRootUnorderedAccessView(2, ind_va);
                     l.SetComputeRootUnorderedAccessView(3, slot.compact_va);
                     note_dred(list, || format!(
                         "mesh_emu prep compact slot={} ind={:#x} comp={:#x} {}",
-                        slot.index, slot.indirect_va, slot.compact_va,
+                        slot.index, ind_va, slot.compact_va,
                         item.dred_label.as_deref().unwrap_or("")
                     ));
                     l.Dispatch(1, 1, 1);
@@ -824,209 +1227,87 @@ pub(crate) fn flush_batch(
             unsafe {
                 l.SetComputeRootSignature(&bufs.prep_fast_root);
                 l.SetPipelineState(&bufs.prep_fast_pso);
-                let mut bindings = PrepBindings::<4>::new();
+                l.SetComputeRootUnorderedAccessView(3, bufs.hwm_gpu_va);
+                let mut bindings = PrepBindings::<5>::new();
                 for item in items.iter().filter(|item| item.direct_groups == 0 && !indexed_draw(item)) {
-                    let slot = bufs.slot(item.slot_index);
-                    let consts = [item.cap, item.max_primitives, item.args_off, 0];
-                    prep_root_elided += bind_prep(l, &mut bindings, consts, 4, item.args_base);
-                    l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+                    let ind_va = arena.indirect_va + (item.slot_index as u64) * ARENA_INDIRECT_STRIDE;
+                    let consts = [item.cap, item.max_primitives, item.args_off, item.direct_base, item.emu_id];
+                    prep_root_elided += bind_prep(l, &mut bindings, consts, 5, item.args_base);
+                    l.SetComputeRootUnorderedAccessView(2, ind_va);
                     l.Dispatch(1, 1, 1);
                 }
             }
         }
 
-        for item in items.iter().filter(|item| needs_prep(item)) {
-            let slot = bufs.slot(item.slot_index);
-            if pre_cs_buf.len() < RING * 2 {
-                pre_cs_buf.push(
-                    &slot.indirect,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                );
-            }
+        if needs_any_prep && pre_cs_buf.len() < RING * 2 {
+            pre_cs_buf.push(
+                &arena.indirect,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
         }
     } else if has_indirect {
         let mut to_ind_uav = MeshTransitions::new();
-        for item in items {
-            if item.direct_groups != 0 {
-                continue;
-            }
-            let slot = bufs.slot(item.slot_index);
-            let ind_before = batch_before(ind_before_mask, item.slot_index, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-            if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && to_ind_uav.len() < RING {
-                to_ind_uav.push(
-                    &slot.indirect,
-                    ind_before,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                );
-            }
+        if !hwm_before_uav && to_ind_uav.len() < RING * 2 {
+            to_ind_uav.push(
+                &bufs.hwm_gpu,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
         }
+        let ind_before = if arena_ind_before_arg {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        to_ind_uav.push(
+            &arena.indirect,
+            ind_before,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
         to_ind_uav.record(l);
         // Flush any prior compute UAV writes into the title's indirect args buffer
         // before PREP_FAST reads `item.args_base` via root SRV (critical on AMD RDNA 1).
-        batch_args_barrier(l, items);
-
-        unsafe {
-            l.SetComputeRootSignature(&bufs.prep_fast_root);
-            l.SetPipelineState(&bufs.prep_fast_pso);
-            let mut bindings = PrepBindings::<4>::new();
-            for item in items {
-                if item.direct_groups != 0 {
-                    continue;
-                }
-                let slot = bufs.slot(item.slot_index);
-                note_dred(list, || {
-                    format!(
-                        "mesh_emu prep_fast slot={} args={:#x}+{} {}",
-                        item.slot_index,
-                        item.args_base,
-                        item.args_off,
-                        item.dred_label.as_deref().unwrap_or("")
-                    )
-                });
-                let fast_consts: [u32; 4] = [item.cap, item.max_primitives, item.args_off, 0];
-                prep_root_elided += bind_prep(l, &mut bindings, fast_consts, 4, item.args_base);
-                l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
-                l.Dispatch(1, 1, 1);
-            }
+        // Nothing but batches since the last wait: none of them writes a title buffer.
+        if args_wait {
+            batch_args_barrier(l, items);
         }
 
-        for item in items {
-            if item.direct_groups != 0 {
-                continue;
-            }
-            let slot = bufs.slot(item.slot_index);
-            if pre_cs_buf.len() < RING * 2 {
-                pre_cs_buf.push(
-                    &slot.indirect,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                );
-            }
+        prep_root_elided += record_prep(list, bufs, arena, items);
+
+        if pre_cs_buf.len() < RING * 2 {
+            pre_cs_buf.push(
+                &arena.indirect,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
         }
     }
 
-    // Queue all batch slots' `output` (-> UAV) and emit ONE combined barrier before Phase 2.
-    for item in items {
-        let slot = bufs.slot(item.slot_index);
-        let out_before = batch_before(out_before_mask, item.slot_index, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && pre_cs_buf.len() < RING * 2 {
-            pre_cs_buf.push(
-                &slot.output,
-                out_before,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            );
-        }
+    // Transition the batch's output arenas (-> UAV) in ONE single barrier before Phase 2.
+    for i in output_arenas() {
+        let out_before = if arenas_before_srv & (1 << i) != 0 {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        pre_cs_buf.push(
+            &bufs.arena(i).output,
+            out_before,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
     }
     pre_cs_buf.record(l);
 
-    // Phase 2: All emulated mesh compute dispatches back-to-back.
-    crate::cardzones::own(list, "mesh emulation compute");
-    let mut cur_cs_root = 0usize;
-    let mut cur_cs_pso = 0usize;
-    let mut prev_cs: Option<&PendingMeshDraw> = None;
-    unsafe {
-        for item in items {
-            if item.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
-            let slot = bufs.slot(item.slot_index);
-            let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
-            let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
-            if let Some(label) = item.profile_label.as_ref() {
-                crate::cardzones::mark(list, (pso_raw as u64) ^ 0x4db92d8c6400a200, || std::borrow::Cow::Owned(format!("mesh compute: {label}")));
-            }
-            let same_pipeline = cur_cs_root == root_raw && cur_cs_pso == pso_raw;
-            if cur_cs_root != root_raw {
-                l.SetComputeRootSignature(&item.cs_root);
-                cur_cs_root = root_raw;
-            }
-            if cur_cs_pso != pso_raw {
-                l.SetPipelineState(&item.cs_pso);
-                cur_cs_pso = pso_raw;
-            }
-            let same = same_pipeline && prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding));
-            let previous = prev_cs.filter(|_| same_pipeline && (delta || same)).map(|p| &p.cs_binding);
-            if !same && let Some((param, vals)) = &item.cs_binding.user_data
-                && !previous.is_some_and(|p| same_user_data(p, &item.cs_binding))
-            {
-                let s = vals.as_slice();
-                l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
-            }
-            let previous_views = previous.map(|p| p.views.as_slice());
-            for (i, view @ &(param, kind, va)) in item.cs_binding.views.as_slice().iter().enumerate().filter(|_| !same) {
-                if !changed_view(previous_views, i, view) {
-                    continue;
-                }
-                match kind {
-                    0 => l.SetComputeRootConstantBufferView(param, va),
-                    2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
-                    _ => l.SetComputeRootShaderResourceView(param, va),
-                }
-            }
-            l.SetComputeRootUnorderedAccessView(item.cs_uav_param, slot.output_va);
-            if let Some(param) = item.fused_index_param {
-                l.SetComputeRootUnorderedAccessView(param, slot.compact_va + COMPACT_IB_OFFSET);
-            }
-            if let Some(base_param) = item.cs_base_param {
-                let previous = prev_cs.and_then(|p| p.cs_base_param.map(|param| (param, p.direct_base)));
-                if unchanged_extra(same_pipeline, previous, (base_param, item.direct_base)) {
-                    extra_root_elided += 1;
-                } else {
-                    l.SetComputeRoot32BitConstant(base_param, item.direct_base, 0);
-                }
-            }
-            if let Some(map_param) = item.cs_map_param {
-                let previous = prev_cs.and_then(|p| p.cs_map_param.map(|param| (param, bufs.dummy_srv_va)));
-                if unchanged_extra(same_pipeline, previous, (map_param, bufs.dummy_srv_va)) {
-                    extra_root_elided += 1;
-                } else {
-                    l.SetComputeRootShaderResourceView(map_param, bufs.dummy_srv_va);
-                }
-            }
-            prev_cs = Some(item);
-            if item.direct_groups != 0 {
-                note_dred(list, || {
-                    format!(
-                        "mesh_emu cs direct slot={} out={:#x} g={} {}",
-                        item.slot_index,
-                        slot.output_va,
-                        item.direct_groups,
-                        item.dred_label.as_deref().unwrap_or("")
-                    )
-                });
-                l.Dispatch(item.direct_groups, 1, 1);
-            } else {
-                note_dred(list, || {
-                    format!(
-                        "mesh_emu cs indirect slot={} out={:#x} ind={:#x} {}",
-                        item.slot_index,
-                        slot.output_va,
-                        slot.indirect_va,
-                        item.dred_label.as_deref().unwrap_or("")
-                    )
-                });
-                l.ExecuteIndirect(
-                    &bufs.dispatch_sig,
-                    1,
-                    &slot.indirect,
-                    INDIRECT_DISPATCH_OFFSET,
-                    None,
-                    0,
-                );
-            }
-        }
-    }
+    record_mesh(list, bufs, arena, items);
 
-    // Transition all batch slots' `output` from UAV -> NON_PIXEL_SHADER_RESOURCE in ONE call.
-
-    for item in items {
-        let slot = bufs.slot(item.slot_index);
-        if pre_cs_buf.len() < RING {
-            pre_cs_buf.push(
-                &slot.output,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            );
-        }
+    // Transition the batch's output arenas from UAV -> NON_PIXEL_SHADER_RESOURCE in ONE single barrier.
+    for i in output_arenas() {
+        pre_cs_buf.push(
+            &bufs.arena(i).output,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
     }
     pre_cs_buf.record(l);
 
@@ -1072,11 +1353,11 @@ pub(crate) fn flush_batch(
                     position_offset,
                     if is_ordered { item.direct_groups * item.max_primitives } else { 0 },
                 ];
-                prep_root_elided += bind_prep(l, &mut bindings, consts, if is_ordered { 7 } else { 4 }, slot.output_va);
+                prep_root_elided += bind_prep(l, &mut bindings, consts, if is_ordered { 7 } else { 4 }, item.output_va);
                 l.SetComputeRootUnorderedAccessView(2, slot.compact_va);
                 note_dred(list, || format!(
                     "mesh_emu compact slot={} out={:#x} comp={:#x} {}",
-                    slot.index, slot.output_va, slot.compact_va,
+                    slot.index, item.output_va, slot.compact_va,
                     item.dred_label.as_deref().unwrap_or("")
                 ));
                 if item.direct_groups != 0 {
@@ -1086,11 +1367,12 @@ pub(crate) fn flush_batch(
                         l.Dispatch(groups, 1, 1);
                     }
                 } else {
+                    let ind_off = (item.slot_index as u64) * ARENA_INDIRECT_STRIDE;
                     l.ExecuteIndirect(
                         &bufs.dispatch_sig,
                         1,
-                        &slot.indirect,
-                        INDIRECT_COMPACT_DISPATCH_OFFSET,
+                        &arena.indirect,
+                        ind_off + INDIRECT_COMPACT_DISPATCH_OFFSET,
                         None,
                         0,
                     );
@@ -1111,6 +1393,161 @@ pub(crate) fn flush_batch(
         pre_cs_buf.record(l);
     }
 
+    record_draws(list, bufs, arena, items, compact, ordered_mask);
+    if !tail_om.is_empty() {
+        apply_om(list, tail_om);
+    }
+    if prep_root_elided != 0 {
+        STAT_PREP_ROOT_ELIDED.fetch_add(prep_root_elided, Ordering::Relaxed);
+    }
+}
+
+/// The setup of a batch's indirect draws (no compaction): their arguments, into `arena`. How many
+/// root arguments were left out.
+fn record_prep(list: &crate::host::HostList, bufs: &Buffers, arena: &Arena, items: &[PendingMeshDraw]) -> u64 {
+    let l = &list.list;
+    let mut prep_root_elided = 0u64;
+    unsafe {
+        l.SetComputeRootSignature(&bufs.prep_fast_root);
+        l.SetPipelineState(&bufs.prep_fast_pso);
+        l.SetComputeRootUnorderedAccessView(3, bufs.hwm_gpu_va);
+        let mut bindings = PrepBindings::<5>::new();
+        for item in items {
+            if item.direct_groups != 0 {
+                continue;
+            }
+            let ind_va = arena.indirect_va + (item.slot_index as u64) * ARENA_INDIRECT_STRIDE;
+            note_dred(list, || {
+                format!(
+                    "mesh_emu prep_fast slot={} args={:#x}+{} {}",
+                    item.slot_index,
+                    item.args_base,
+                    item.args_off,
+                    item.dred_label.as_deref().unwrap_or("")
+                )
+            });
+            let fast_consts: [u32; 5] = [item.cap, item.max_primitives, item.args_off, item.direct_base, item.emu_id];
+            prep_root_elided += bind_prep(l, &mut bindings, fast_consts, 5, item.args_base);
+            l.SetComputeRootUnorderedAccessView(2, ind_va);
+            l.Dispatch(1, 1, 1);
+        }
+    }
+    prep_root_elided
+}
+
+/// The mesh programs of a batch, their counts in `arena`.
+fn record_mesh(list: &crate::host::HostList, bufs: &Buffers, arena: &Arena, items: &[PendingMeshDraw]) {
+    let l = &list.list;
+    let delta = root_delta_enabled();
+    let mut extra_root_elided = 0u64;
+    // Phase 2: All emulated mesh compute dispatches back-to-back.
+    crate::cardzones::own(list, "mesh emulation compute");
+    let mut cur_cs_root = 0usize;
+    let mut cur_cs_pso = 0usize;
+    let mut prev_cs: Option<&PendingMeshDraw> = None;
+    unsafe {
+        for item in items {
+            if item.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
+            let slot = bufs.slot(item.slot_index);
+            let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
+            let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
+            if let Some(label) = item.profile_label.as_ref() {
+                crate::cardzones::mark(list, (pso_raw as u64) ^ 0x4db92d8c6400a200, || std::borrow::Cow::Owned(format!("mesh compute: {label}")));
+            }
+            let same_pipeline = cur_cs_root == root_raw && cur_cs_pso == pso_raw;
+            if cur_cs_root != root_raw {
+                l.SetComputeRootSignature(&item.cs_root);
+                cur_cs_root = root_raw;
+            }
+            if cur_cs_pso != pso_raw {
+                l.SetPipelineState(&item.cs_pso);
+                cur_cs_pso = pso_raw;
+            }
+            let same = same_pipeline && prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding));
+            let previous = prev_cs.filter(|_| same_pipeline && (delta || same)).map(|p| &p.cs_binding);
+            if !same && let Some((param, vals)) = &item.cs_binding.user_data
+                && !previous.is_some_and(|p| same_user_data(p, &item.cs_binding))
+            {
+                let s = vals.as_slice();
+                l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+            }
+            let previous_views = previous.map(|p| p.views.as_slice());
+            for (i, view @ &(param, kind, va)) in item.cs_binding.views.as_slice().iter().enumerate().filter(|_| !same) {
+                if !changed_view(previous_views, i, view) {
+                    continue;
+                }
+                match kind {
+                    0 => l.SetComputeRootConstantBufferView(param, va),
+                    2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
+                    _ => l.SetComputeRootShaderResourceView(param, va),
+                }
+            }
+            l.SetComputeRootUnorderedAccessView(item.cs_uav_param, item.output_va);
+            if let Some(param) = item.fused_index_param {
+                l.SetComputeRootUnorderedAccessView(param, slot.compact_va + COMPACT_IB_OFFSET);
+            }
+            if let Some(base_param) = item.cs_base_param {
+                let previous = prev_cs.and_then(|p| p.cs_base_param.map(|param| (param, p.direct_base)));
+                if unchanged_extra(same_pipeline, previous, (base_param, item.direct_base)) {
+                    extra_root_elided += 1;
+                } else {
+                    l.SetComputeRoot32BitConstant(base_param, item.direct_base, 0);
+                }
+            }
+            if let Some(map_param) = item.cs_map_param {
+                let previous = prev_cs.and_then(|p| p.cs_map_param.map(|param| (param, bufs.dummy_srv_va)));
+                if unchanged_extra(same_pipeline, previous, (map_param, bufs.dummy_srv_va)) {
+                    extra_root_elided += 1;
+                } else {
+                    l.SetComputeRootShaderResourceView(map_param, bufs.dummy_srv_va);
+                }
+            }
+            prev_cs = Some(item);
+            if item.direct_groups != 0 {
+                note_dred(list, || {
+                    format!(
+                        "mesh_emu cs direct slot={} out={:#x} g={} {}",
+                        item.slot_index,
+                        item.output_va,
+                        item.direct_groups,
+                        item.dred_label.as_deref().unwrap_or("")
+                    )
+                });
+                l.Dispatch(item.direct_groups, 1, 1);
+            } else {
+                let ind_off = (item.slot_index as u64) * ARENA_INDIRECT_STRIDE;
+                note_dred(list, || {
+                    format!(
+                        "mesh_emu cs indirect slot={} out={:#x} ind={:#x} {}",
+                        item.slot_index,
+                        item.output_va,
+                        arena.indirect_va + ind_off,
+                        item.dred_label.as_deref().unwrap_or("")
+                    )
+                });
+                l.ExecuteIndirect(
+                    &bufs.dispatch_sig,
+                    1,
+                    &arena.indirect,
+                    ind_off + INDIRECT_DISPATCH_OFFSET,
+                    None,
+                    0,
+                );
+            }
+        }
+    }
+    if extra_root_elided != 0 {
+        STAT_EXTRA_ROOT_ELIDED.fetch_add(extra_root_elided, Ordering::Relaxed);
+    }
+}
+
+/// The draws of a batch in the title's order, with the state changes between them. `compact` and
+/// `ordered_mask`: the slots drawn by an index buffer ([`mesh_batch_masks`]).
+fn record_draws(list: &crate::host::HostList, bufs: &Buffers, arena: &Arena, items: &[PendingMeshDraw], compact: u64, ordered_mask: u64) {
+    let l = &list.list;
+    let delta = root_delta_enabled();
+    let ordered = |item: &PendingMeshDraw| ordered_mask & (1u64 << item.slot_index) != 0;
+    let indexed_draw = |item: &PendingMeshDraw| compact & (1u64 << item.slot_index) != 0;
     // Phase 3: All unpack-VS + PS graphics draws back-to-back.
     crate::cardzones::own(list, "mesh emulation raster");
     let mut cur_gfx_root = 0usize;
@@ -1166,7 +1603,7 @@ pub(crate) fn flush_batch(
                 }
             }
             prev_gfx = Some(item);
-            l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, slot.output_va);
+            l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, item.output_va);
             if skip_draw() {
                 continue;
             }
@@ -1176,7 +1613,7 @@ pub(crate) fn flush_batch(
                     format!(
                         "mesh_emu draw compact slot={} out={:#x} comp={:#x} {}",
                         item.slot_index,
-                        slot.output_va,
+                        item.output_va,
                         slot.compact_va,
                         item.dred_label.as_deref().unwrap_or("")
                     )
@@ -1205,7 +1642,7 @@ pub(crate) fn flush_batch(
                     format!(
                         "mesh_emu draw direct slot={} out={:#x} groups={} vertices={} {}",
                         item.slot_index,
-                        slot.output_va,
+                        item.output_va,
                         item.direct_groups,
                         item.direct_groups * item.max_primitives * 3,
                         item.dred_label.as_deref().unwrap_or("")
@@ -1213,12 +1650,13 @@ pub(crate) fn flush_batch(
                 });
                 l.DrawInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0);
             } else {
+                let ind_off = (item.slot_index as u64) * ARENA_INDIRECT_STRIDE;
                 note_dred(list, || {
                     format!(
                         "mesh_emu draw indirect slot={} out={:#x} ind={:#x} cap={} max_prims={} stride={} {}",
                         item.slot_index,
-                        slot.output_va,
-                        slot.indirect_va,
+                        item.output_va,
+                        arena.indirect_va + ind_off,
                         item.cap,
                         item.max_primitives,
                         item.group_bytes,
@@ -1228,23 +1666,185 @@ pub(crate) fn flush_batch(
                 l.ExecuteIndirect(
                     &bufs.draw_sig,
                     1,
-                    &slot.indirect,
-                    INDIRECT_DRAW_OFFSET,
+                    &arena.indirect,
+                    ind_off + INDIRECT_DRAW_OFFSET,
                     None,
                     0,
                 );
             }
         }
     }
-    if !tail_om.is_empty() {
-        apply_om(list, tail_om);
+}
+
+/// Whether draws whose pixel program stores go in batches too ([`Stage::pixel_batch_safe`]). Off
+/// with `LARP_MESH_BATCH_STORES=0`.
+///
+/// [`Stage::pixel_batch_safe`]: crate::pipeline::host::Stage
+pub(crate) fn batch_stores_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_BATCH_STORES").is_none_or(|v| v != "0"))
+        && !crate::ab::old(crate::ab::Part::Stores)
+}
+
+/// Whether batches that follow each other at once overlap on the card ([`step`]). Off with
+/// `LARP_MESH_OVERLAP=0`; never with the ways that write an index buffer.
+pub(crate) fn overlap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| batch_enabled() && !compact_enabled() && !indexed_unpack_enabled()
+        && std::env::var_os("LARP_MESH_OVERLAP").is_none_or(|v| v != "0"))
+        && !crate::ab::old(crate::ab::Part::Overlap)
+}
+
+/// A batch of which a part is recorded.
+pub(crate) struct HeldBatch {
+    items: Vec<PendingMeshDraw>,
+    tail: Vec<OmChange>,
+    /// The arena its arguments lie in.
+    args: usize,
+    /// The arenas it writes, a bit each.
+    outputs: u8,
+    indirect: bool,
+    /// Its mesh programs are recorded, its draws not yet.
+    computed: bool,
+}
+
+/// The batches begun, oldest first: at most one computed, then at most one set up.
+#[derive(Default)]
+pub(crate) struct Held(Vec<HeldBatch>);
+
+impl Held {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
-    if prep_root_elided != 0 {
-        STAT_PREP_ROOT_ELIDED.fetch_add(prep_root_elided, Ordering::Relaxed);
+
+    /// The arenas the last of them writes. The batch after it runs its mesh programs beside its
+    /// draws: it must write others.
+    pub(crate) fn last_outputs(&self) -> u8 {
+        self.0.last().map_or(0, |b| b.outputs)
     }
-    if extra_root_elided != 0 {
-        STAT_EXTRA_ROOT_ELIDED.fetch_add(extra_root_elided, Ordering::Relaxed);
+
+    /// An arena for the arguments of a new batch, that none of these has its own in.
+    fn free_args(&self, count: usize, wish: usize) -> Option<usize> {
+        (0..count).map(|k| (wish + k) % count).find(|&i| self.0.iter().all(|b| b.args != i))
     }
+}
+
+/// One step of overlapped batches: behind a single round of barriers the draws of the batch whose
+/// mesh programs ran, the mesh programs of the one set up, and the setup of `new`. None of the
+/// three touches what another writes, so the card runs them beside each other. What is drawn to
+/// its end is given back, for its memory.
+fn step(list: &crate::host::HostList, held: &mut Held, new: Option<HeldBatch>) -> Option<HeldBatch> {
+    let bufs = buffers()?;
+    let l = &list.list;
+    let drawn = held.0.first().is_some_and(|b| b.computed).then(|| held.0.remove(0));
+    debug_assert!(held.0.len() <= 1 && held.0.iter().all(|b| !b.computed));
+    let mut new = new;
+    // A batch of direct draws has no setup to wait for.
+    if held.0.is_empty() && let Some(b) = new.take_if(|b| !b.indirect) {
+        held.0.push(b);
+    }
+    let mut barriers = MeshTransitions::new();
+    if let Some(b) = &drawn {
+        for i in (0..bufs.arena_count()).filter(|i| b.outputs & (1 << i) != 0) {
+            barriers.push(&bufs.arena(i).output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+    }
+    if let Some(b) = held.0.first() {
+        debug_assert_eq!(b.outputs & drawn.as_ref().map_or(0, |d| d.outputs), 0);
+        let (before, ..) = list.mesh_batch_states(b.args, b.outputs, false, 0, false);
+        if b.indirect {
+            barriers.push(&bufs.arena(b.args).indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        }
+        for i in (0..bufs.arena_count()).filter(|i| b.outputs & (1 << i) != 0) {
+            let was = if before & (1 << i) != 0 { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_COMMON };
+            barriers.push(&bufs.arena(i).output, was, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+    }
+    let setup = new.as_ref().filter(|b| b.indirect);
+    if let Some(b) = setup {
+        let (_, args_before, _, hwm_before) = list.mesh_batch_states(b.args, 0, true, 0, true);
+        if !hwm_before {
+            barriers.push(&bufs.hwm_gpu, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        let was = if args_before { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT } else { D3D12_RESOURCE_STATE_COMMON };
+        barriers.push(&bufs.arena(b.args).indirect, was, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    barriers.record(l);
+    if let Some(b) = setup && list.mesh_emu_args_wait() {
+        batch_args_barrier(l, &b.items);
+    }
+    if let Some(b) = &drawn {
+        record_draws(list, bufs, bufs.arena(b.args), &b.items, 0, 0);
+        if !b.tail.is_empty() {
+            apply_om(list, &b.tail);
+        }
+    }
+    if let Some(b) = held.0.first_mut() {
+        record_mesh(list, bufs, bufs.arena(b.args), &b.items);
+        b.computed = true;
+    }
+    if let Some(b) = setup {
+        crate::cardzones::own(list, "mesh emulation prepare");
+        let elided = record_prep(list, bufs, bufs.arena(b.args), &b.items);
+        STAT_PREP_ROOT_ELIDED.fetch_add(elided, Ordering::Relaxed);
+    }
+    held.0.extend(new);
+    drawn
+}
+
+/// Records a batch as far as it may overlap those before and after it; `last`: nothing follows, all
+/// of it and of those before. `outputs`: the arenas it writes. The vectors come back empty.
+pub(crate) fn overlap_batch(
+    list: &crate::host::HostList,
+    held: &mut Held,
+    items: &mut Vec<PendingMeshDraw>,
+    tail: &mut Vec<OmChange>,
+    last: bool,
+) {
+    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Mesh);
+    let Some(bufs) = buffers() else { return };
+    let mut spare = None;
+    if !items.is_empty() {
+        STAT_FLUSHES.fetch_add(1, Ordering::Relaxed);
+        STAT_FLUSH_ITEMS.fetch_add(items.len() as u64, Ordering::Relaxed);
+        if !held.is_empty() {
+            STAT_OVERLAPS.fetch_add(1, Ordering::Relaxed);
+        }
+        let outputs = items.iter().fold(0u8, |m, item| m | 1 << item.arena_index);
+        // Two are begun at most, and there are never fewer than three arenas (`overlap_fits`).
+        let args = held.free_args(bufs.arena_count(), items[0].arena_index).unwrap_or(0);
+        let batch = HeldBatch {
+            indirect: items.iter().any(|item| item.direct_groups == 0),
+            items: std::mem::take(items),
+            tail: std::mem::take(tail),
+            args,
+            outputs,
+            computed: false,
+        };
+        spare = step(list, held, Some(batch));
+    }
+    if last {
+        while !held.is_empty() {
+            spare = step(list, held, None).or(spare);
+        }
+        if !tail.is_empty() {
+            apply_om(list, tail);
+            tail.clear();
+        }
+    }
+    if let Some(mut b) = spare {
+        b.items.clear();
+        b.tail.clear();
+        *items = b.items;
+        if tail.is_empty() {
+            *tail = b.tail;
+        }
+    }
+}
+
+/// Whether there are arenas enough for the arguments of three batches at once.
+pub(crate) fn overlap_fits(bufs: &Buffers) -> bool {
+    overlap_enabled() && bufs.arena_count() >= 3
 }
 
 struct MeshTransitions<'a> {
@@ -1477,15 +2077,26 @@ cbuffer PrepFastArgs : register(b0) {
     uint max_primitives;
     uint args_offset;
     uint first_group;
+    uint emu_id;
 };
 
 ByteAddressBuffer args_buf  : register(t0);
 RWByteAddressBuffer out_ind : register(u0);
+RWByteAddressBuffer hwm_buf : register(u1);
 
 [numthreads(1, 1, 1)]
 void main() {
     uint gx = args_buf.Load(args_offset);
+    if (gx > 0u && gx <= 65535u && emu_id < 16384u) {
+        uint prev;
+        hwm_buf.InterlockedMax(emu_id * 4u, gx, prev);
+    }
     uint emitted = (gx > first_group && gx <= 65535u) ? min(gx - first_group, group_cap) : 0u;
+#ifdef COUNT
+    uint before;
+    hwm_buf.InterlockedAdd(COUNT + (emitted == 0u ? 0u : 4u), 1u, before);
+    if (emitted != 0u) hwm_buf.InterlockedAdd(COUNT + 8u, emitted, before);
+#endif
     out_ind.Store3(0, uint3(emitted, 1, 1));
     out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
     out_ind.Store(32, 0u);
@@ -1666,6 +2277,143 @@ fn layer_budget_lowers_the_mesh_memory_limit_only() {
     assert_eq!(mesh_ring_size(with_layer_budget(16 * GIB, 7200 << 20)), 32);
 }
 
+pub(crate) fn half_chunks() -> bool {
+    static HALF: OnceLock<bool> = OnceLock::new();
+    *HALF.get_or_init(|| indirect_chunk_limit() == 4
+        && std::env::var_os("LARP_MESH_HALF_CHUNKS").is_some_and(|v| v == "1"))
+}
+
+// Split each existing range in place. The second half receives any odd
+// group, so the following range always starts at the original boundary.
+pub(crate) fn batch_ranges(cap: u32, limit: usize, half: bool) -> impl Iterator<Item = (u32, u32)> {
+    let split = half && cap > 1 && limit == 4;
+    let parts = if split { 2 } else { 1 };
+    (0..limit * parts).map(move |i| {
+        let base = (i / parts) as u32 * cap;
+        if !split {
+            (base, cap)
+        } else if i % 2 == 0 {
+            (base, cap / 2)
+        } else {
+            (base + cap / 2, cap - cap / 2)
+        }
+    })
+}
+
+#[test]
+fn eight_chunks_match_four() {
+    for cap in [1, 2, 3, 127, 1024, 2047, 4095, 4096] {
+        let mut end = 0;
+        let mut count = 0;
+        for (base, len) in batch_ranges(cap, 4, true) {
+            assert_eq!(base, end);
+            assert!(len > 0 && len <= cap);
+            end += len;
+            count += 1;
+        }
+        assert_eq!(end, 4 * cap);
+        assert_eq!(count, if cap == 1 { 4 } else { 8 });
+        assert_eq!(batch_ranges(cap, 4, false).count(), 4);
+        assert_eq!(batch_ranges(cap, 1, true).count(), 1);
+    }
+}
+
+fn wide_mb() -> u64 {
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        if indirect_chunk_limit() != 4 || half_chunks() || std::env::var_os("LARP_MESH_EMU_MB").is_some()
+            || std::env::var_os("LARP_MESH_EMU_GROUP_CAP").is_some() {
+            return 0;
+        }
+        match std::env::var("LARP_MESH_WIDE").as_deref() {
+            Ok("2") => 32,
+            Ok("1") => 16,
+            _ => 0,
+        }
+    })
+}
+
+fn wide_pool() -> bool {
+    wide_mb() != 0
+}
+
+// Only PREP_FAST draws without a slot map. Keep exactly four original
+// chunks of coverage, even when a smaller allocation wins on retry.
+pub(crate) fn paired_chunks(bytes: u64, stride: u32, cap: u32, limit: usize) -> (u32, usize) {
+    if wide_pool() && limit == 4 && cap != 0 && cap <= MAX_GROUP_CAP {
+        let factor = match bytes >> 20 { 32 => 4, 16 => 2, _ => 1 };
+        if u64::from(stride) * u64::from(cap * factor) <= bytes {
+            return (cap * factor, limit / factor as usize);
+        }
+    }
+    (cap, limit)
+}
+
+#[test]
+fn wide_mesh_coverage() {
+    for stride in [128, 2048, 2096, 4096, 8192, 9344, 65536] {
+        let cap = bounded_group_cap(8 << 20, stride, MAX_GROUP_CAP);
+        for mb in [8, 16, 32] {
+            let (groups, count) = paired_chunks(mb << 20, stride, cap, 4);
+            assert_eq!(groups * count as u32, cap * 4);
+            assert!(u64::from(groups) * u64::from(stride) <= mb << 20);
+            assert_eq!(count, if wide_pool() { 32 / mb as usize } else { 4 });
+        }
+    }
+}
+
+// UMA dedicated memory can be only a firmware reservation (#254).
+fn scratch_budget(dedicated: u64, local: u64, uma: bool) -> u64 {
+    if uma && local > 0 { local.min(2 << 30) }
+    else { mesh_memory_limit(dedicated, local) }
+}
+
+#[test]
+fn uma_scratch_respects_local_budget() {
+    let reserved = 128 << 20;
+    assert_eq!(scratch_budget(reserved, 16 << 30, false), reserved);
+    assert_eq!(scratch_budget(reserved, 0, true), reserved);
+    assert_eq!(scratch_budget(reserved, 512 << 20, true), 512 << 20);
+    let budget = scratch_budget(reserved, 16 << 30, true);
+    assert!(mesh_pool_allowed(32 << 20, 8 << 20, 8, budget));
+    assert!(!mesh_pool_allowed(32 << 20, 8 << 20, 16, budget));
+}
+
+
+#[test]
+fn adaptive_indirect_budget_and_arena_pool_sizing() {
+    // Unseen pipeline starts at 2 MiB.
+    let (cap0, res0) = adaptive_indirect_budget(32 << 20, 4096, 0, true);
+    assert_eq!(res0, 2 << 20);
+    assert_eq!(cap0, 512);
+    // Small pipeline (hwm=10, gb=4096): +32 -> 42*4096 = 172 KiB -> 192 KiB (no pow2 bloat!).
+    let (cap_s, res_s) = adaptive_indirect_budget(32 << 20, 4096, 10, true);
+    assert_eq!(res_s, 192 << 10);
+    assert_eq!(cap_s, 48);
+    // Medium pipeline (hwm=520, gb=4096): 1.25x -> 650*4096 = 2600 KiB -> 2624 KiB (not 8 MiB!).
+    let (cap_m, res_m) = adaptive_indirect_budget(32 << 20, 4096, 520, true);
+    assert_eq!(res_m, 2624 << 10);
+    assert_eq!(cap_m, 656);
+    // Large flickering pipeline (hwm=5000, gb=9344): clamped to full 32 MiB (4x wide).
+    let (cap_l, res_l) = adaptive_indirect_budget(32 << 20, 9344, 5000, true);
+    assert_eq!(cap_l, ((32 << 20) / 9344) as u32);
+    assert!(res_l <= 32 << 20);
+    // Zero stride / disabled adaptive fallback.
+    assert_eq!(adaptive_indirect_budget(32 << 20, 0, 100, true).0, 0);
+    let (cap_off, res_off) = adaptive_indirect_budget(32 << 20, 4096, 5000, false);
+    assert_eq!(cap_off, 2048);
+    assert_eq!(res_off, 8 << 20);
+    // VRAM budget checks: 16 GB (4x112 MiB), 6 GB (4x64 MiB), 4 GB (4x32 MiB).
+    assert!(arena_pool_allowed(112 << 20, 4, 64 << 10, 64, 16 << 30));
+    assert!(arena_pool_allowed(64 << 20, 4, 64 << 10, 64, 6 << 30));
+    assert!(arena_pool_allowed(32 << 20, 4, 64 << 10, 64, 4 << 30));
+    // Intel Arc 140T UMA (16 GB shared / 128 MiB dedicated -> 2 GiB cap -> 512 MiB allowance).
+    let uma_budget = scratch_budget(128 << 20, 16 << 30, true);
+    assert!(arena_pool_allowed(32 << 20, 4, 64 << 10, 64, uma_budget));
+}
+
+
+#[cfg(test)]
 fn mesh_ring_size(memory: u64) -> usize {
     if memory != 0 && memory <= 8 << 30 { 32 } else { RING }
 }
@@ -1674,101 +2422,172 @@ fn mesh_ring_candidates(preferred: usize) -> impl Iterator<Item = usize> {
     [RING, 32, 16, 8].into_iter().filter(move |&count| count <= preferred)
 }
 
+#[cfg(test)]
 fn mesh_pool_bytes(size: u64, compact_size: u64, slots: usize) -> u64 {
     (size.next_multiple_of(64 << 10) + compact_size.next_multiple_of(64 << 10) + (128 << 10))
         .saturating_mul(slots as u64)
 }
 
+#[cfg(test)]
 fn mesh_pool_allowed(size: u64, compact_size: u64, slots: usize, memory: u64) -> bool {
     let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
     mesh_pool_bytes(size, compact_size, slots) <= allowance
 }
 
+fn arena_pool_bytes(arena_size: u64, arena_count: usize, compact_size: u64, slots: usize) -> u64 {
+    arena_size.next_multiple_of(64 << 10).saturating_mul(arena_count as u64)
+        .saturating_add(
+            (compact_size.next_multiple_of(64 << 10) + (128 << 10))
+                .saturating_mul(slots as u64),
+        )
+}
+
+fn arena_pool_allowed(arena_size: u64, arena_count: usize, compact_size: u64, slots: usize, memory: u64) -> bool {
+    let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
+    arena_pool_bytes(arena_size, arena_count, compact_size, slots) <= allowance
+}
+
 fn create_buffers(h: &Host) -> Option<Buffers> {
     let custom_bytes = mesh_output_size_for(std::env::var("LARP_MESH_EMU_MB").ok().as_deref());
 
-    let memory = mesh_memory_limit(h.adapter_memory(), h.video_memory_groups().map_or(0, |groups| groups[0][0]));
-    // The layer's own budget where `--card-budget` lowers it, so a shared or
-    // smaller-run card sizes the scratch ring as such a card would.
-    let memory = with_layer_budget(memory, crate::cardmem::figures().map_or(0, |f| f.budget));
-    // `LARP_MESH_EMU_RING=8|16|32|64`: the slots, and so the draws a batch holds at most.
-    let preferred_ring = std::env::var("LARP_MESH_EMU_RING").ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|v| [8, 16, 32, RING].contains(v))
-        .unwrap_or_else(|| mesh_ring_size(memory));
-    let mut chosen = None;
-    let mut candidates = Vec::new();
-    for size in custom_bytes.into_iter().chain(OUTPUT_FALLBACK_SIZES.iter().copied()) {
-        if !candidates.contains(&size) {
-            candidates.push(size);
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // SAFETY: initialized node zero descriptor of the requested type and size.
+    let uma = unsafe {
+        h.device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1,
+            (&raw mut arch).cast(), std::mem::size_of_val(&arch) as u32)
+    }.is_ok() && arch.UMA.as_bool();
+    let budget = h.video_memory_groups().map_or(0, |groups| groups[0][0]);
+    // The layer's own budget where `--card-budget` lowers it, so a shared or smaller-run
+    // card sizes the scratch as such a card would.
+    let memory = with_layer_budget(scratch_budget(h.adapter_memory(), budget, uma), crate::cardmem::figures().map_or(0, |f| f.budget));
+
+    let fast = fast_enabled();
+    let wide_fast = fast && fast_wide_enabled() && wide_mb() == 32
+        && !compact_enabled() && !indexed_unpack_enabled();
+
+    let compact_size = if !compact_enabled() && !fast && !indexed_unpack_enabled() {
+        64 << 10
+    } else if wide_fast {
+        wide_fast_index_pool_size(true, 32 << 20, COMPACT_FALLBACK_SIZES[0])
+    } else {
+        COMPACT_FALLBACK_SIZES[0]
+    };
+
+    // Allocate rotating shared output+indirect arenas sized to VRAM budget.
+    // On >=12 GB GPUs: 8 x 56 MiB = 448 MiB. On 6-8 GB GPUs: 8 x 32 MiB = 256 MiB.
+    // On <=4 GB GPUs:  8 x 16 MiB = 128 MiB. Many small ones: a batch takes as many as it needs,
+    // and the one after it, whose mesh programs run beside its draws, needs others.
+    let (default_arena_sizes, preferred_arenas): (&[u64], &[usize]) = if memory == 0 || memory >= 12 << 30 {
+        (&[56 << 20, 48 << 20, 32 << 20], &[8, 4, 2])
+    } else if memory >= 6 << 30 {
+        (&[32 << 20, 24 << 20, 16 << 20], &[8, 4, 2])
+    } else {
+        (&[16 << 20, 8 << 20], &[8, 4, 2])
+    };
+    let custom_arena = std::env::var("LARP_MESH_ARENA_MB").ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| (8..=256).contains(&v))
+        .map(|v| v << 20);
+    let mut arena_candidates = Vec::new();
+    for size in custom_arena.into_iter().chain(default_arena_sizes.iter().copied()) {
+        if !arena_candidates.contains(&size) {
+            arena_candidates.push(size);
         }
     }
 
-    let fast = fast_enabled();
-    let mut compact_size = COMPACT_FALLBACK_SIZES[0];
-    'sizes: for size in candidates {
-        compact_size = if !compact_enabled() && !fast && !indexed_unpack_enabled() {
-            64 << 10
-        } else if size >= (8 << 20) {
-            COMPACT_FALLBACK_SIZES[0]
-        } else if size >= (4 << 20) {
-            COMPACT_FALLBACK_SIZES[1]
-        } else {
-            COMPACT_FALLBACK_SIZES[2]
-        };
-        for count in mesh_ring_candidates(preferred_ring) {
-            if !mesh_pool_allowed(size, compact_size, count, memory) {
-                tracing::warn!(output_mb = size >> 20, ring = count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
+    let custom_ring = std::env::var("LARP_MESH_EMU_RING").ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0 && v <= RING);
+    let target_ring = custom_ring.unwrap_or(RING);
+
+    let mut chosen_arenas = None;
+    'arenas: for arena_size in arena_candidates {
+        for &arena_count in preferred_arenas {
+            if !arena_pool_allowed(arena_size, arena_count, compact_size, target_ring, memory) {
                 continue;
             }
-            let mut made = Vec::with_capacity(count);
+            let mut made = Vec::with_capacity(arena_count);
             let mut ok = true;
-            for idx in 0..count {
-                let Some(output) = h.uav_buffer_now(size) else {
+            for _ in 0..arena_count {
+                let Some(output) = h.uav_buffer_now(arena_size) else {
                     ok = false;
                     break;
                 };
-                let Some(indirect) = h.uav_buffer_now(64) else {
-                    ok = false;
-                    break;
-                };
-                let Some(slot_map) = h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4) else {
-                    ok = false;
-                    break;
-                };
-                let Some(compact) = h.uav_buffer_now(compact_size) else {
+                let Some(indirect) = h.uav_buffer_now((RING as u64) * ARENA_INDIRECT_STRIDE) else {
                     ok = false;
                     break;
                 };
                 // SAFETY: valid GPU buffers.
-                let (output_va, indirect_va, slot_map_va, compact_va) = unsafe {
-                    (
-                        output.GetGPUVirtualAddress(),
-                        indirect.GetGPUVirtualAddress(),
-                        slot_map.GetGPUVirtualAddress(),
-                        compact.GetGPUVirtualAddress(),
-                    )
+                let (output_va, indirect_va) = unsafe {
+                    (output.GetGPUVirtualAddress(), indirect.GetGPUVirtualAddress())
                 };
-                made.push(Slot {
-                    index: idx,
-                    output,
-                    output_va,
-                    indirect,
-                    indirect_va,
-                    slot_map,
-                    slot_map_va,
-                    compact,
-                    compact_va,
-                });
+                made.push(Arena { output, output_va, indirect, indirect_va });
             }
-            if ok && made.len() == count {
-                chosen = Some((size, made));
-                break 'sizes;
+            if ok && made.len() == arena_count {
+                chosen_arenas = Some((arena_size, made));
+                break 'arenas;
             }
         }
     }
+    let (arena_bytes, arenas) = chosen_arenas?;
+    let output_bytes = custom_bytes.unwrap_or(32 << 20).min(arena_bytes);
 
-    let (output_bytes, slots) = chosen?;
+    let mut chosen_slots = None;
+    for count in mesh_ring_candidates(target_ring) {
+        let mut made = Vec::with_capacity(count);
+        let mut ok = true;
+        for idx in 0..count {
+            let Some(indirect) = h.uav_buffer_now(64) else {
+                ok = false;
+                break;
+            };
+            let Some(slot_map) = h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4) else {
+                ok = false;
+                break;
+            };
+            let Some(compact) = h.uav_buffer_now(compact_size) else {
+                ok = false;
+                break;
+            };
+            // SAFETY: valid GPU buffers.
+            let (indirect_va, slot_map_va, compact_va) = unsafe {
+                (
+                    indirect.GetGPUVirtualAddress(),
+                    slot_map.GetGPUVirtualAddress(),
+                    compact.GetGPUVirtualAddress(),
+                )
+            };
+            made.push(Slot {
+                index: idx,
+                indirect,
+                indirect_va,
+                slot_map,
+                slot_map_va,
+                compact,
+                compact_va,
+            });
+        }
+        if ok && made.len() == count {
+            chosen_slots = Some(made);
+            break;
+        }
+    }
+    let slots = chosen_slots?;
+
+    let hwm_gpu = h.uav_buffer_now(HWM_BYTES)?;
+    // SAFETY: valid GPU buffer.
+    let hwm_gpu_va = unsafe { hwm_gpu.GetGPUVirtualAddress() };
+    let hwm_rb0 = h.read_back_buffer(crate::hostmem::Pool::ReadBack, HWM_BYTES)?;
+    let hwm_rb1 = h.read_back_buffer(crate::hostmem::Pool::ReadBack, HWM_BYTES)?;
+    let mut ptr0 = std::ptr::null_mut();
+    let mut ptr1 = std::ptr::null_mut();
+    // SAFETY: persistently mapping two READBACK buffers owned by static `Buffers`.
+    unsafe {
+        hwm_rb0.Map(0, None, Some(&mut ptr0)).ok()?;
+        hwm_rb1.Map(0, None, Some(&mut ptr1)).ok()?;
+    }
+    let hwm_ptrs = [ptr0.cast::<u32>() as *const u32, ptr1.cast::<u32>() as *const u32];
+
     if output_bytes < custom_bytes.unwrap_or(8 << 20) {
         tracing::warn!(output_mb = output_bytes >> 20, "mesh emulation scratch capacity reduced; large draws may be clipped");
     }
@@ -1797,32 +2616,47 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let draw_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?;
     let draw_indexed_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)?;
 
-    let out_va_min = slots.iter().map(|s| s.output_va).min().unwrap_or(0);
-    let out_va_max = slots
+    let out_va_min = arenas.iter().map(|a| a.output_va).min().unwrap_or(0);
+    let out_va_max = arenas
         .iter()
-        .map(|s| s.output_va.saturating_add(output_bytes))
+        .map(|a| a.output_va.saturating_add(arena_bytes))
         .max()
         .unwrap_or(0);
+    let pool_mb = arena_pool_bytes(arena_bytes, arenas.len(), compact_size, slots.len()) >> 20;
     tracing::info!(
+        arenas = arenas.len(),
+        arena_mb = arena_bytes >> 20,
         output_mb = output_bytes >> 20,
         compact_kb = compact_size >> 10,
         ring = slots.len(),
-        pool_mb = mesh_pool_bytes(output_bytes, compact_size, slots.len()) >> 20,
+        pool_mb,
+        adaptive_wide = adaptive_wide_enabled(),
         max_group_cap = MAX_GROUP_CAP,
         batch = batch_enabled(),
         batch_limit = batch_limit(),
         compact = compact_enabled(),
         root_delta = root_delta_enabled(),
         fast,
+        wide_fast,
         out_va_range = format_args!("{out_va_min:#x}..{out_va_max:#x}"),
         "mesh emulation runtime buffers ready"
     );
 
     Some(Buffers {
+        arenas,
+        arena_bytes,
+        next_arena: AtomicUsize::new(0),
         slots,
         next: AtomicUsize::new(0),
         output_bytes,
         compact_bytes: compact_size,
+        hwm_gpu,
+        hwm_gpu_va,
+        hwm_readback: [hwm_rb0, hwm_rb1],
+        hwm_ptrs,
+        hwm_fences: [AtomicU64::new(0), AtomicU64::new(0)],
+        hwm_copy_due: AtomicU8::new(0),
+        hwm_next_slot: AtomicU8::new(1),
         prep_root,
         prep_pso,
         prep_fast_root,
@@ -1892,7 +2726,7 @@ fn create_prep_fast_pipeline(
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 4,
+                    Num32BitValues: 5,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -1912,6 +2746,16 @@ fn create_prep_fast_pipeline(
             Anonymous: D3D12_ROOT_PARAMETER_0 {
                 Descriptor: D3D12_ROOT_DESCRIPTOR {
                     ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 1,
                     RegisterSpace: 0,
                 },
             },
@@ -1942,12 +2786,17 @@ fn create_prep_fast_pipeline(
         )
     };
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, sig_slice) }.ok()?;
+    let mut source = String::new();
+    if counting() {
+        source = format!("#define COUNT {}u\n", COUNTED * 4);
+    }
+    source.push_str(PREP_FAST_SOURCE);
     let mut code = None;
     let mut compile_err = None;
     unsafe {
         D3DCompile(
-            PREP_FAST_SOURCE.as_ptr().cast(),
-            PREP_FAST_SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("mesh_emu_prep_fast"),
             None,
             None,
@@ -2368,21 +3217,23 @@ mod tests {
                 upload
             });
             let card = make(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let hwm_card = make(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             let back = make(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
-            let mut cache = PrepBindings::<4>::new();
+            let mut cache = PrepBindings::<5>::new();
             let mut skipped = 0;
             let mut expected = Vec::new();
             for i in 0..32usize {
                 if i % 8 == 0 {
                     list.SetComputeRootSignature(&root);
                     list.SetPipelineState(&pso);
+                    list.SetComputeRootUnorderedAccessView(3, hwm_card.GetGPUVirtualAddress());
                     cache.reset();
                 }
                 let source = (i / 4) % 2;
                 let offset = (i / 2) % 2;
                 let cap = if i < 16 { 8 } else { 4 };
-                let constants = [cap, 16, offset as u32 * 4, 0];
-                skipped += bind_prep(&list, &mut cache, constants, 4, sources[source].GetGPUVirtualAddress());
+                let constants = [cap, 16, offset as u32 * 4, 0, 1];
+                skipped += bind_prep(&list, &mut cache, constants, 5, sources[source].GetGPUVirtualAddress());
                 list.SetComputeRootUnorderedAccessView(2, card.GetGPUVirtualAddress() + (i * 64) as u64);
                 list.Dispatch(1, 1, 1);
                 let groups = ([3u32, 11][source] + offset as u32 * 5).min(cap);
@@ -2829,15 +3680,17 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
         let timestamp_heap = timestamp_heap.unwrap();
         let timestamps = h.read_back_buffer(Pool::ReadBack, 16).expect("mesh E2E timestamp readback");
         unsafe { list.EndQuery(&timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
+        let arena = bufs.arena(0);
+        transition(&list, &bufs.hwm_gpu, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         for i in 0..128u32 {
             let slot = bufs.slot(i as usize % bufs.slot_count());
             let direct = i % 4 == 0;
             let counted_window = !compact && i % 16 == 0;
             let counted_zero = !compact && i % 16 == 8;
             let groups = if counted_window { 1 } else if counted_zero { 0 } else if direct { 5 } else { 2 };
-            transition(&list, &slot.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-            unsafe { list.CopyBufferRegion(&slot.output, 0, &output, 0, output_bytes) };
-            transition(&list, &slot.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(&list, &arena.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            unsafe { list.CopyBufferRegion(&arena.output, 0, &output, 0, output_bytes) };
+            transition(&list, &arena.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             let fused_direct = indexed && direct;
             if compact {
                 assert!(compact_fits(bufs.compact_bytes, groups, emu.max_primitives));
@@ -2868,7 +3721,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
                         list.SetComputeRootSignature(root);
                         list.SetPipelineState(pso);
                         list.SetComputeRoot32BitConstant(0, 0, 0);
-                        list.SetComputeRootShaderResourceView(1, slot.output_va);
+                        list.SetComputeRootShaderResourceView(1, arena.output_va);
                         list.SetComputeRootUnorderedAccessView(2, slot.compact_va + COMPACT_IB_OFFSET);
                         list.Dispatch(groups, 1, 1);
                     }
@@ -2886,7 +3739,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
                     list.SetComputeRootSignature(root);
                     list.SetPipelineState(pso);
                     list.SetComputeRoot32BitConstants(0, if indexed { 7 } else { 4 }, c.as_ptr().cast(), 0);
-                    list.SetComputeRootShaderResourceView(1, slot.output_va);
+                    list.SetComputeRootShaderResourceView(1, arena.output_va);
                     list.SetComputeRootUnorderedAccessView(2, slot.compact_va);
                     if direct {
                         list.Dispatch((groups * emu.max_primitives).div_ceil(128), 1, 1);
@@ -2912,12 +3765,13 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
                         list.Dispatch(1, 1, 1);
                         transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                     } else {
-                        let c = [5u32, emu.max_primitives, 0, 0];
+                        let c = [5u32, emu.max_primitives, 0, 0, 1];
                         list.SetComputeRootSignature(&bufs.prep_fast_root);
                         list.SetPipelineState(&bufs.prep_fast_pso);
-                        list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                        list.SetComputeRoot32BitConstants(0, 5, c.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, args_va);
                         list.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+                        list.SetComputeRootUnorderedAccessView(3, bufs.hwm_gpu_va);
                         list.Dispatch(1, 1, 1);
                     }
                 }
@@ -2926,7 +3780,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
             unsafe {
                 list.SetGraphicsRootSignature(&gfx_root);
                 list.SetPipelineState(&gfx_pso);
-                list.SetGraphicsRootShaderResourceView(0, slot.output_va);
+                list.SetGraphicsRootShaderResourceView(0, arena.output_va);
                 list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 if compact {
                     let ibv = D3D12_INDEX_BUFFER_VIEW {
@@ -2961,8 +3815,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
                 }
                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             }
-            transition(&list, &slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            transition(&list, &arena.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         }
+        transition(&list, &bufs.hwm_gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         unsafe {
             list.EndQuery(&timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             list.ResolveQueryData(&timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &timestamps, 0);

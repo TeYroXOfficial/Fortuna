@@ -3447,7 +3447,7 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4243,7 +4243,11 @@ pub(super) mod tests {
     }
 
     // Production table, range index, staging heap and list order are process globals.
-    pub(in crate::descriptor) fn run_isolated(test: &str) -> bool {
+    pub(crate) fn run_isolated(test: &str) -> bool {
+        run_isolated_with(test, |_| {})
+    }
+
+    pub(in crate::descriptor) fn run_isolated_with(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
         const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
         if std::env::var_os(CHILD).is_none() {
             use std::io::Read;
@@ -4258,12 +4262,15 @@ pub(super) mod tests {
                 })
             }
 
-            let mut child = Command::new(std::env::current_exe().unwrap())
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
                 .args(["--exact", test])
                 .env(CHILD, "1")
                 .env("LARP_ENTRY_BUSY_DIRECT", "1")
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure(&mut command);
+            let mut child = command
                 .spawn()
                 .expect("isolated GPU test subprocess started");
             let read_stdout = drain_pipe(child.stdout.take().expect("piped child stdout"));

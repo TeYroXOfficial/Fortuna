@@ -27,6 +27,8 @@ struct Spot {
 
 const HOLD: f32 = 12.0;
 const FLIGHT: f64 = 20.0;
+/// Seconds for each light of `LARP_LIGHT_PICTURES`.
+const LIGHT_EACH: f32 = 7.0;
 
 const DOWNTOWN: &[[f32; 3]] = &[
     [-778.9, -192.2, 2.0], [-690.0, -192.2, 2.4], [-683.3, -190.9, 2.4], [-679.0, -187.6, 2.4], [-669.2, -176.5, 2.4],
@@ -116,6 +118,9 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 static FACING: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
 /// How far the camera was off at the last look, heading and pitch in radians.
 static OFF: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// For the log of a flight: looks of the title, of them blocked by its look
+/// lock (not steered), and steered.
+pub(crate) static LOOKS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 /// The camera looks this much down (radians): ahead over the player's shoulder.
 const DOWN: f32 = -0.06;
 
@@ -138,6 +143,7 @@ pub(crate) fn steer() -> Option<[f32; 2]> {
     for (a, v) in OFF.iter().zip(off) {
         a.store(v.to_bits(), Ordering::Relaxed);
     }
+    LOOKS[2].fetch_add(1, Ordering::Relaxed);
     // Some of it a look: the camera read is a frame or two old.
     Some(off.map(|v| (v * 0.2).clamp(-0.2, 0.2)))
 }
@@ -298,23 +304,59 @@ fn fly(spot: &Spot, log: &TpLog, pictures_to: Option<&Path>) -> Result<(), Strin
     if let Err(line) = warp(start, heading) {
         log.say(&format!("{}: warp -> {line}", spot.id));
     }
+    // `LARP_LIGHT_PICTURES=1`: before the flight a picture with each of the lights a card without
+    // rays can have (`larp_gpu::LIGHTS`), all of the same view.
+    let lights: &[&str] = if pictures_to.is_some() && super::var("LARP_LIGHT_PICTURES").is_some_and(|v| v == "1") {
+        &larp_gpu::LIGHTS
+    } else {
+        &[]
+    };
+    let hold = HOLD + LIGHT_EACH * lights.len() as f32;
     let flight = FlyPlan {
         speed: (route.length / FLIGHT) as f32,
         step: None,
         up: spot.up,
         laps: 1,
         guard: true,
-        hold: HOLD,
+        hold,
         take: true,
     };
     let (shared, reporter) = fly_start(&route, flight, start, None, None)?;
     let began = Instant::now();
     let (mut tap, mut pictured) = (0u32, pictures_to.is_none());
+    let (mut light, mut lit) = (usize::MAX, false);
+    let mut said = 0u64;
+    for l in &LOOKS {
+        l.store(0, Ordering::Relaxed);
+    }
     while shared.state.load(Ordering::Acquire) == FLY_RUNNING {
         sleep(Duration::from_millis(100));
+        // Where the camera looked, each second: a look it lost shows here.
+        if began.elapsed().as_secs() > said {
+            said = began.elapsed().as_secs();
+            let [looks, blocked, steered] = LOOKS.each_ref().map(|l| l.swap(0, Ordering::Relaxed));
+            log.say(&format!("{}: {said} s, looks {looks}, blocked {blocked}, steered {steered}; {}", spot.id, off_words()));
+        }
         if began.elapsed() > Duration::from_secs_f64(5.0 * f64::from(tap + 1)) {
             press(if tap % 2 == 0 { Key::W } else { Key::S }, Duration::from_millis(120));
             tap += 1;
+        }
+        // Each light has its time to settle; its picture is asked for near the end of it.
+        let into = began.elapsed().as_secs_f32() - HOLD;
+        if into >= 0.0 {
+            let n = (into / LIGHT_EACH) as usize;
+            if n != light && n <= lights.len() {
+                light = n;
+                larp_gpu::try_light(lights.get(n).copied().unwrap_or(""));
+                lit = false;
+            }
+            if let (Some(name), Some(f), false) = (lights.get(light), pictures_to, lit)
+                && into - n as f32 * LIGHT_EACH > LIGHT_EACH - 2.5
+            {
+                lit = true;
+                let _ = std::fs::write(f.join("now"), b"");
+                log.say(&format!("{}: picture with the light {name}", spot.id));
+            }
         }
         if !pictured && began.elapsed() > Duration::from_secs_f32(HOLD - 4.0) {
             pictured = true;
@@ -323,10 +365,11 @@ fn fly(spot: &Spot, log: &TpLog, pictures_to: Option<&Path>) -> Result<(), Strin
                 log.say(&format!("{}: picture asked for; {}", spot.id, off_words()));
             }
         }
-        if began.elapsed() > Duration::from_secs_f64(f64::from(HOLD) + FLIGHT * 3.0) {
+        if began.elapsed() > Duration::from_secs_f64(f64::from(hold) + FLIGHT * 3.0) {
             fly_stop(&shared);
         }
     }
+    larp_gpu::try_light("");
     let _ = reporter.join();
     if shared.state.load(Ordering::Acquire) == FLY_FINISHED {
         Ok(())

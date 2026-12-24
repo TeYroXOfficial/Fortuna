@@ -11,6 +11,7 @@ Wersja warstwy zgodności Xbox Series dla Windowsa, dostrojona pod karty AMD Rad
 ## Co w niej jest
 
 - **Karty bez mesh shaderów.** Radeony RX 5000 (RDNA1) i podobne działają przez emulację na compute, opartą na NoMesh.
+- **Kolory bez ray tracingu.** Karty, które nie liczą promieni, dostają zastępcze światło odbite, odbicia i balans bieli, porównane obok siebie z obrazem z ray tracingiem.
 - **Anti-Lag na każdej karcie.** Anti-Lag 2 od AMD tam, gdzie ma go sterownik, a gdzie indziej własne rozwiązanie. Działa też z generowaniem klatek.
 - **Benchmark.** Gra sama przelatuje przez 10 miejsc i wypisuje FPS w każdym, razem z ustawieniami. Działa na kopii save'ów.
 - **Launcher w jednym pliku.** Ustawienia z gotowymi zestawami, klawiatura i mysz, save'y, mody, przygotowanie shaderów i brakujące składniki. Po polsku i angielsku.
@@ -34,7 +35,7 @@ Radeon RX 7800 XT, Ryzen 9 9950X, 1920x1200, tryb Series X, FSR w natywnej rozdz
 | Wyspy Key Lento | 39,0 | 21,4 |
 | Centrum nocą | 38,3 | 27,2 |
 
-Ścieżka dla RX 5000 była testowana w symulacji na RX 7800 XT, z wyłączonymi mesh shaderami i mniejszą pamięcią karty. Nadal potrzebne są raporty z prawdziwych kart.
+Ścieżka dla RX 5000 jest testowana głównie na RX 7800 XT z wyłączonymi mesh shaderami i ray tracingiem. Gra działała też na prawdziwym RX 5700 XT, ale starsza wersja raz straciła tam kartę (`0x887A0006`). Przyczyna nie jest jeszcze znana, więc raporty z prawdziwych kart są mile widziane.
 
 ## Jak używać
 
@@ -44,7 +45,7 @@ Radeon RX 7800 XT, Ryzen 9 9950X, 1920x1200, tryb Series X, FSR w natywnej rozdz
 
 Pierwsze uruchomienie trwa dłużej, bo kompilują się shadery. Możesz to zrobić wcześniej w **Wydajność > Shadery**.
 
-Potrzebny jest Windows 10 lub 11 (64-bit), procesor z AVX2 i karta z Direct3D 12. Przy 8 GB pamięci karty zacznij od trybu Series S. Gra rezerwuje około 24 GB pamięci, więc plik stronicowania Windowsa zostaw na automatycznym.
+Potrzebny jest Windows 10 lub 11 (64-bit), procesor z AVX2 i karta z Direct3D 12. Przy 8 GB pamięci karty zacznij od trybu Series S. Gra rezerwuje około 24 GB pamięci, więc plik stronicowania Windowsa powinien mieć co najmniej 12 GB. Launcher to sprawdza i może go ustawić.
 
 ## Co gdzie leży
 

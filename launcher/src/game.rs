@@ -58,6 +58,8 @@ pub struct Config {
     /// The launcher's window: its size in points, and `max`, `full` or nothing.
     pub window: [f32; 2],
     pub window_mode: String,
+    /// The card the upscaler was last chosen for ([`Machine::suits`]).
+    pub card_for: String,
 }
 
 impl Default for Config {
@@ -87,6 +89,7 @@ impl Default for Config {
             nick: String::new(),
             window: [0.0; 2],
             window_mode: String::new(),
+            card_for: String::new(),
         }
     }
 }
@@ -169,8 +172,11 @@ pub struct Machine {
     pub ram_gb: f32,
     /// What Windows lends to all programs together now: RAM and page file.
     pub lends_gb: f32,
-    /// The most it may lend, where the page file is of a set size or off.
-    pub lends_most_gb: Option<f32>,
+    /// The least and the most MB of page file, where its size is set or it is
+    /// off; `None` where Windows sizes it.
+    pub paging: Option<(u64, u64)>,
+    /// The processor's name.
+    pub cpu: String,
     pub threads: usize,
     pub screen: (u32, u32, u32),
 }
@@ -189,6 +195,34 @@ impl Machine {
         let digits = self.card.to_ascii_uppercase().split_once("RX ").map(|(_, r)| r.chars().take_while(char::is_ascii_digit).collect::<String>());
         self.amd() && digits.is_some_and(|d| d.len() == 4 && d.parse::<u32>().is_ok_and(|n| n >= 6000))
     }
+    /// Whether the card runs DLSS: NVIDIA's older ones do not.
+    pub fn rtx(&self) -> bool {
+        self.nvidia() && self.card.to_ascii_uppercase().contains("RTX")
+    }
+    /// Whether it runs DLSS frame generation: RTX 40 and newer.
+    pub fn rtx_frames(&self) -> bool {
+        let c = self.card.to_ascii_uppercase();
+        let digits = c.split_once("RTX ").map(|(_, r)| r.chars().take_while(char::is_ascii_digit).collect::<String>());
+        self.rtx() && !c.contains("QUADRO") && digits.is_some_and(|d| d.len() == 4 && d.parse::<u32>().is_ok_and(|n| n >= 4000))
+    }
+    /// What to change once for a card not seen before: DLSS on RTX cards in
+    /// place of FSR or no choice, and no DLSS where it does not run. Another
+    /// upscaler, or none, is the player's own choice and stays.
+    pub fn suits(&self, upscaler: &str, generator: &str) -> Vec<(String, String)> {
+        let mut new = Vec::new();
+        let mut set = |k: &str, v: &str| new.push((k.to_owned(), v.to_owned()));
+        if self.rtx() && matches!(upscaler, "default" | "fsr") {
+            set("upscaler", "dlss");
+        } else if !self.rtx() && upscaler == "dlss" {
+            set("upscaler", "fsr");
+        }
+        if self.rtx_frames() && matches!(generator, "default" | "fsr") {
+            set("frame_generator", "dlss");
+        } else if !self.rtx_frames() && generator == "dlss" {
+            set("frame_generator", "fsr");
+        }
+        new
+    }
     /// The screen's own size, if the layer offers it.
     pub fn native(&self) -> Option<String> {
         let s = format!("{}x{}", self.screen.0, self.screen.1);
@@ -198,7 +232,7 @@ impl Machine {
     pub fn read() -> Machine {
         use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut m = Machine { threads: std::thread::available_parallelism().map_or(0, |n| n.get()), ..Default::default() };
+        let mut m = Machine { cpu: processor(), threads: std::thread::available_parallelism().map_or(0, |n| n.get()), paging: page_files().and_then(|l| page_mb(&l)), ..Default::default() };
         // SAFETY: both structs are plain data with their sizes set.
         unsafe {
             let mut mode: DEVMODEW = std::mem::zeroed();
@@ -211,7 +245,6 @@ impl Machine {
             if GlobalMemoryStatusEx(&mut mem) != 0 {
                 m.ram_gb = mem.ullTotalPhys as f32 / (1u64 << 30) as f32;
                 m.lends_gb = mem.ullTotalPageFile as f32 / (1u64 << 30) as f32;
-                m.lends_most_gb = page_files().and_then(|l| page_most_mb(&l)).map(|mb| (m.ram_gb + mb as f32 / 1024.0).max(m.lends_gb));
             }
         }
         if let Some(card) = cards().into_iter().next() {
@@ -221,37 +254,165 @@ impl Machine {
     }
 }
 
-/// The page files Windows is set to keep.
-fn page_files() -> Option<Vec<String>> {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
-    let (key, name) = (wide("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management"), wide("PagingFiles"));
+const PAGING: &str = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
+
+/// A text of the registry's part for the whole PC; several lines for a list.
+fn registry(key: &str, name: &str) -> Option<Vec<String>> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    let (key, name) = (wide(key), wide(name));
     let mut b = [0u16; 2048];
     let mut n = size_of_val(&b) as u32;
     // SAFETY: the buffer and its size go together; the names end in a zero.
-    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_MULTI_SZ, std::ptr::null_mut(), b.as_mut_ptr().cast(), &mut n) };
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ, std::ptr::null_mut(), b.as_mut_ptr().cast(), &mut n) };
     (r == 0).then(|| b[..(n as usize / 2).min(b.len())].split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect())
 }
 
-/// The most the page files may grow to; `None` where Windows sizes any of
-/// them itself. A line is `C:\\pagefile.sys 2048 4096`, with no sizes or
-/// `0 0` for Windows' own choice.
-fn page_most_mb(list: &[String]) -> Option<u64> {
-    let mut sum = 0;
-    for l in list {
-        let mut w = l.rsplitn(3, ' ');
-        match (w.next().and_then(|n| n.parse::<u64>().ok()), w.next().and_then(|n| n.parse::<u64>().ok())) {
-            (Some(most), Some(_)) if most > 0 => sum += most,
-            _ => return None,
-        }
-    }
-    Some(sum)
+/// The processor's name, as `AMD Ryzen 9 9950X`.
+fn processor() -> String {
+    registry("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString").and_then(|l| l.into_iter().next()).map(|s| processor_name(&s)).unwrap_or_default()
 }
 
+/// Without marks, clock and the words after the model.
+fn processor_name(s: &str) -> String {
+    let s = s.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
+    let s = s.split(" @ ").next().unwrap_or_default();
+    let s = s.split(" with Radeon").next().unwrap_or_default();
+    let words = s.split_whitespace().filter(|w| !matches!(*w, "CPU" | "Processor") && !w.ends_with("-Core"));
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// The page files Windows is set to keep.
+fn page_files() -> Option<Vec<String>> {
+    registry(PAGING, "PagingFiles")
+}
+
+/// The sizes of a line `C:\\pagefile.sys 2048 4096`; `None` for Windows' own
+/// choice, which has no sizes or `0 0`.
+fn page_line(l: &str) -> Option<(u64, u64)> {
+    let mut w = l.rsplitn(3, ' ');
+    let (most, least) = (w.next()?.parse().ok()?, w.next()?.parse().ok()?);
+    (most > 0).then_some((least, most))
+}
+
+/// The least and the most the page files take together; `None` where Windows
+/// sizes any of them itself.
+fn page_mb(list: &[String]) -> Option<(u64, u64)> {
+    list.iter().try_fold((0, 0), |s, l| page_line(l).map(|(a, b)| (s.0 + a, s.1 + b)))
+}
+
+/// The smallest page file to have.
+pub const PAGE_LEAST_MB: u64 = 12 * 1024;
+/// What the game (up to about 24 GB, the card's share with it), Windows and
+/// other programs may take together.
+const LENDS_GB: f32 = 44.0;
+/// Left free on the drive.
+const SPARE_MB: u64 = 10 * 1024;
+
 impl Machine {
-    /// The game takes up to about 24 GB, the card's share with it; Windows
-    /// and other programs take theirs on top.
+    /// The page file there is for certain, in MB: the least of a set size,
+    /// else what Windows keeps now. What a file may grow to does not count:
+    /// the game asks for memory faster than Windows makes the file bigger,
+    /// and a full drive stops it.
+    pub fn page_sure(&self) -> u64 {
+        self.paging.map_or(((self.lends_gb - self.ram_gb).max(0.0) * 1024.0).round() as u64, |(least, _)| least)
+    }
+    /// Whether the page file is off or too small for the game.
     pub fn lends_too_little(&self) -> bool {
-        self.lends_most_gb.is_some_and(|g| g < 44.0)
+        // (Windows' own sum is a few MB off.)
+        self.page_sure() + 256 < PAGE_LEAST_MB || self.paging.is_some_and(|(_, most)| self.ram_gb + (most as f32 / 1024.0) < LENDS_GB)
+    }
+    /// Whether a new size waits for Windows to start again.
+    pub fn paging_waits(&self) -> bool {
+        self.paging.is_some_and(|(least, _)| self.lends_gb + 0.5 < self.ram_gb + least as f32 / 1024.0)
+    }
+    /// The least and the most MB to set.
+    pub fn page_wish(&self) -> (u64, u64) {
+        (PAGE_LEAST_MB, (2 * PAGE_LEAST_MB).max((LENDS_GB - self.ram_gb).max(0.0).ceil() as u64 * 1024))
+    }
+    pub fn read_paging(&mut self) {
+        self.paging = page_files().and_then(|l| page_mb(&l));
+    }
+}
+
+/// The page files with one of the size `wish`: on a drive that has one, else
+/// on Windows' own, where there is room. Those of a set size on other drives
+/// stay. `free`: MB free on a drive.
+fn page_plan(list: &[String], windows: char, wish: (u64, u64), free: impl Fn(char) -> u64) -> Option<Vec<String>> {
+    let drive = |l: &str| l.chars().next().map(|c| c.to_ascii_uppercase()).filter(char::is_ascii_alphabetic);
+    // (The file that is there makes room for the new one.)
+    let room = |d: char| free(d) + list.iter().filter(|l| drive(l) == Some(d)).filter_map(|l| page_line(l)).map(|s| s.0).sum::<u64>();
+    let at = list.iter().filter_map(|l| drive(l)).chain([windows.to_ascii_uppercase()]).find(|&d| room(d) >= wish.1 + SPARE_MB)?;
+    let mut new: Vec<String> = list.iter().filter(|l| drive(l).is_some_and(|d| d != at) && page_line(l).is_some()).cloned().collect();
+    new.push(format!("{at}:\\pagefile.sys {} {}", wish.0, wish.1));
+    Some(new)
+}
+
+fn free_mb(drive: char) -> u64 {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut n = 0u64;
+    // SAFETY: the path ends in a zero; the call writes one number.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide(&format!("{drive}:\\")).as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &mut n) };
+    if ok == 0 { 0 } else { n >> 20 }
+}
+
+fn new_paging(m: &Machine) -> Option<Vec<String>> {
+    let windows = std::env::var("SystemDrive").ok().and_then(|d| d.chars().next()).unwrap_or('C');
+    page_plan(&page_files()?, windows, m.page_wish(), free_mb)
+}
+
+/// What the page file's button came to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Paged {
+    Done,
+    /// The player said no to Windows' question.
+    Refused,
+    /// No drive has the room.
+    Full,
+    Failed,
+}
+
+/// `--page-file`: this program with an administrator's rights, started by
+/// [`set_paging`]. Writes the setting and leaves.
+pub fn write_paging() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_MULTI_SZ, RegSetKeyValueW};
+    let m = Machine::read();
+    if !m.lends_too_little() {
+        return true;
+    }
+    let Some(list) = new_paging(&m) else { return false };
+    let mut data: Vec<u16> = list.iter().flat_map(|l| wide(l)).collect();
+    data.push(0);
+    // SAFETY: the data and its size go together; the names end in a zero.
+    unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, wide(PAGING).as_ptr(), wide("PagingFiles").as_ptr(), REG_MULTI_SZ, data.as_ptr().cast(), size_of_val(&data[..]) as u32) == 0 }
+}
+
+/// Sets the page file. Windows asks the player first. Waits for the answer.
+pub fn set_paging(m: &Machine) -> Paged {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    if new_paging(m).is_none() {
+        return Paged::Full;
+    }
+    let Ok(me) = std::env::current_exe() else { return Paged::Failed };
+    let (verb, file, args) = (wide("runas"), wide(&me.to_string_lossy()), wide("--page-file"));
+    // SAFETY: the texts live until the call returns; the process is closed once.
+    unsafe {
+        let mut s: SHELLEXECUTEINFOW = std::mem::zeroed();
+        s.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        s.fMask = SEE_MASK_NOCLOSEPROCESS;
+        (s.lpVerb, s.lpFile, s.lpParameters) = (verb.as_ptr(), file.as_ptr(), args.as_ptr());
+        if ShellExecuteExW(&mut s) == 0 {
+            return if GetLastError() == ERROR_CANCELLED { Paged::Refused } else { Paged::Failed };
+        }
+        if s.hProcess.is_null() {
+            return Paged::Failed;
+        }
+        let mut code = 1;
+        WaitForSingleObject(s.hProcess, INFINITE);
+        GetExitCodeProcess(s.hProcess, &mut code);
+        CloseHandle(s.hProcess);
+        if code == 0 { Paged::Done } else { Paged::Failed }
     }
 }
 
@@ -460,6 +621,32 @@ pub fn plan(root: &Path, c: &Config, native: Option<String>) -> (Vec<(&'static s
     (env, args)
 }
 
+/// Whether the card was lost in one of the last few runs. Then the layer writes
+/// down which work the card began (`LARP_CRUMBS=2`), so that the log of the
+/// next such crash names it.
+fn lost_the_card(logs: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const RUNS: usize = 5;
+    const TAIL: u64 = 512 << 10;
+    let mut all: Vec<_> = std::fs::read_dir(logs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|e| e == "log") && f.file_name() != "launcher.log")
+        .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+        .collect();
+    all.sort();
+    all.iter().rev().take(RUNS).any(|(_, f)| {
+        let mut end = Vec::new();
+        let read = File::open(f).and_then(|mut f| {
+            let long = f.metadata()?.len();
+            f.seek(SeekFrom::Start(long.saturating_sub(TAIL)))?;
+            f.take(TAIL).read_to_end(&mut end)
+        });
+        read.is_ok() && [&b"device removal:"[..], b"host GPU device removed"].iter().any(|w| end.windows(w.len()).any(|x| x == *w))
+    })
+}
+
 impl Config {
     /// The size the game picks on the console chosen.
     pub fn console_size(&self) -> &'static str {
@@ -491,10 +678,15 @@ impl Running {
         for dir in ["data", "cache", "logs"] {
             std::fs::create_dir_all(root.join(dir)).map_err(|e| format!("{} {dir}: {e}", tr("Nie można utworzyć folderu", "Could not create the folder")))?;
         }
+        // (Not in a benchmark, whose runs are to be alike.)
+        let name_the_work = more.is_empty() && lost_the_card(&root.join("logs"));
         let log = root.join("logs").join(format!("{}-{}.log", if c.debug { "dred" } else { "larp" }, stamp()));
         let out = File::create(&log).map_err(|e| format!("{}: {e}", tr("Nie można utworzyć logu", "Could not create the log")))?;
         let err = out.try_clone().map_err(|e| e.to_string())?;
-        let (env, args) = plan(root, c, native);
+        let (mut env, args) = plan(root, c, native);
+        if name_the_work {
+            env.push(("LARP_CRUMBS", "2".into()));
+        }
         let child = Command::new(&layer)
             .args(args)
             .envs(env)
@@ -546,13 +738,88 @@ mod tests {
 
     #[test]
     fn a_page_file_of_a_set_size_is_told_from_windows_own() {
-        let most = |l: &[&str]| page_most_mb(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(most(&["?:\\pagefile.sys"]), None);
-        assert_eq!(most(&["C:\\pagefile.sys 0 0"]), None);
-        assert_eq!(most(&["C:\\pagefile.sys 1024 2048", "D:\\pagefile.sys 16 4096"]), Some(6144));
-        assert_eq!(most(&[]), Some(0));
-        let m = |g| Machine { lends_most_gb: g, ..Default::default() }.lends_too_little();
-        assert!(m(Some(32.0)) && !m(Some(64.0)) && !m(None));
+        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let sizes = |l: &[&str]| page_mb(&list(l));
+        assert_eq!(sizes(&["?:\\pagefile.sys"]), None);
+        assert_eq!(sizes(&["C:\\pagefile.sys 0 0"]), None);
+        assert_eq!(sizes(&["C:\\pagefile.sys 1024 2048", "D:\\pagefile.sys 16 4096"]), Some((1040, 6144)));
+        assert_eq!(sizes(&[]), Some((0, 0)));
+        let m = |ram_gb, paging| Machine { ram_gb, lends_gb: ram_gb, paging, ..Default::default() };
+        // Off, too small in itself, too small for this RAM.
+        assert!(m(190.0, Some((0, 0))).lends_too_little() && m(190.0, Some((8192, 8192))).lends_too_little() && m(16.0, Some((12288, 24576))).lends_too_little());
+        // 2 GB that may grow, and the same where Windows sizes it.
+        let own = |ram_gb: f32, file: f32| Machine { ram_gb, lends_gb: ram_gb + file, ..Default::default() };
+        assert!(m(32.0, Some((2048, 24576))).lends_too_little() && m(32.0, Some((2048, 2048))).lends_too_little());
+        assert!(own(32.0, 2.0).lends_too_little() && own(190.0, 2.0).lends_too_little() && m(16.0, None).lends_too_little());
+        assert!(!own(32.0, 12.0).lends_too_little() && !own(16.0, 11.99).lends_too_little());
+        assert_eq!((own(32.0, 2.0).page_sure(), m(32.0, Some((2048, 24576))).page_sure()), (2048, 2048));
+        assert!(!m(32.0, Some((12288, 12288))).lends_too_little());
+        assert_eq!((m(64.0, None).page_wish(), m(16.0, None).page_wish(), m(15.7, None).page_wish()), ((12288, 24576), (12288, 28672), (12288, 29696)));
+        for ram in [8.0, 15.7, 32.0, 190.0] {
+            let wish = m(ram, None).page_wish();
+            assert!(!m(ram, Some(wish)).lends_too_little(), "what is set is enough");
+            assert!(m(ram, Some(wish)).paging_waits() && !m(ram, None).paging_waits());
+        }
+        assert!(!m(32.0, Some((0, 0))).paging_waits());
+
+        let wish = (12288, 24576);
+        let plan = |l: &[&str], c, d| page_plan(&list(l), 'c', wish, |x| if x == 'C' { c } else { d });
+        assert_eq!(plan(&[], 90000, 0), Some(list(&["C:\\pagefile.sys 12288 24576"])));
+        assert_eq!(plan(&["c:\\pagefile.sys 1024 2048"], 90000, 0), Some(list(&["C:\\pagefile.sys 12288 24576"])));
+        assert_eq!(plan(&["D:\\pagefile.sys 16 4096"], 90000, 20000), Some(list(&["D:\\pagefile.sys 16 4096", "C:\\pagefile.sys 12288 24576"])));
+        assert_eq!(plan(&["D:\\pagefile.sys 16 4096"], 90000, 90000), Some(list(&["D:\\pagefile.sys 12288 24576"])));
+        assert_eq!(plan(&[], 30000, 0), None, "no room");
+    }
+
+    #[test]
+    fn a_lost_card_is_remembered_for_five_runs() {
+        let d = std::env::temp_dir().join(format!("fortuna-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!lost_the_card(&d));
+        std::fs::create_dir_all(&d).unwrap();
+        let run = |n: u64, text: &str| {
+            let f = File::create(d.join(format!("larp-{n}.log"))).unwrap();
+            std::io::Write::write_all(&mut &f, text.as_bytes()).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 + n)).unwrap();
+        };
+        run(1, "ERROR larp_gpu::host: device removal: the submitting thread was");
+        for n in 2..=5 {
+            run(n, "INFO device removed is watched for");
+            assert!(lost_the_card(&d));
+        }
+        run(6, "fine");
+        assert!(!lost_the_card(&d));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_processor_is_called_by_its_model() {
+        for (s, want) in [
+            ("AMD Ryzen 9 9950X 16-Core Processor            ", "AMD Ryzen 9 9950X"),
+            ("Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz", "Intel Core i7-8700K"),
+            ("12th Gen Intel(R) Core(TM) i5-12400F", "12th Gen Intel Core i5-12400F"),
+            ("Intel(R) Core(TM) Ultra 7 265K", "Intel Core Ultra 7 265K"),
+            ("AMD Ryzen 7 5700G with Radeon Graphics", "AMD Ryzen 7 5700G"),
+        ] {
+            assert_eq!(processor_name(s), want);
+        }
+        assert!(!processor().is_empty());
+    }
+
+    #[test]
+    fn a_new_card_gets_the_upscaler_it_runs() {
+        let suits = |card: &str, up: &str, fg: &str| {
+            let l = Machine { card: card.into(), ..Default::default() }.suits(up, fg);
+            l.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(suits("NVIDIA GeForce RTX 4070", "default", "default"), "upscaler=dlss frame_generator=dlss");
+        assert_eq!(suits("NVIDIA GeForce RTX 3060", "fsr", "fsr"), "upscaler=dlss");
+        assert_eq!(suits("NVIDIA GeForce RTX 5080", "xess", "xess"), "");
+        assert_eq!(suits("NVIDIA GeForce RTX 5080", "off", "dlss"), "");
+        assert_eq!(suits("NVIDIA GeForce GTX 1060 6GB", "default", "default"), "");
+        assert_eq!(suits("AMD Radeon RX 7800 XT", "fsr", "fsr"), "");
+        assert_eq!(suits("AMD Radeon RX 7800 XT", "dlss", "dlss"), "upscaler=fsr frame_generator=fsr");
+        assert_eq!(suits("NVIDIA Quadro RTX 4000", "default", "dlss"), "upscaler=dlss frame_generator=fsr");
     }
 
     #[test]

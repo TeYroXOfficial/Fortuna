@@ -1165,9 +1165,35 @@ pub struct MaterialInstances {
     pub no_root_constant: u8,
 }
 
-/// The record pool (R3) as `gpupool_record48_rebuild_q` writes it.
+/// The record pool (R3) as `gpupool_record48_rebuild_q` writes it, and what
+/// `apps/larp` `record_room.rs` needs to make it larger.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordPool {
+    /// The call that lays out the frame heaps, before the pool is made.
+    pub laid_out: CallSite,
+    /// Offsets in the image of the pool's address (a pointer) and its size
+    /// in bytes (u32), which the title makes the pool from.
+    pub records: usize,
+    pub bytes: usize,
+    /// Offsets in the image of the address and the size (u64 each) of the
+    /// memory region the pool is the last thing in.
+    pub region: usize,
+    pub region_size: usize,
+    /// The size of the region whose unused end was looked at in play, the
+    /// same on both console profiles.
+    pub region_seen: usize,
+    /// How many records the title makes, and how many the list of a frame's
+    /// freed records holds, which nothing checks.
+    pub stock: usize,
+    pub most: usize,
+    /// The allocator's end, after its lock: the index is stored and the
+    /// record's address (0 with none free) goes back to the caller.
+    pub taken: Function,
+    /// The caller's first store to that address.
+    pub store: usize,
+    /// Offset in the image of the index (u32) of the title's record for
+    /// "none", which every set starts with and none gives back.
+    pub none: usize,
     /// In the set: the word that is negative when a record is to be
     /// written (i64).
     pub rebuild_at: usize,
@@ -2090,6 +2116,18 @@ const HOOKS: &[Hooks] = &[Hooks {
             no_root_constant: 0xFF,
         },
         record_pool: RecordPool {
+            laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+            records: 0x77A_E2F8,
+            bytes: 0x77A_E300,
+            region: 0x77A_EB08,
+            region_size: 0x77A_EB18,
+            region_seen: 49_283_072,
+            stock: 20_000,
+            most: 40_000,
+            // mov [rsi], eax; mov rax, rdi.
+            taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+            store: 0x4F3_FC13,
+            none: 0x6BA_7C30,
             rebuild_at: 16,
             index_mask: 0x3F_FFFF,
             pool: 0x8F2_37C8,
@@ -2556,6 +2594,26 @@ mod tests {
             assert!(bytes[bytes.len() - 1] < 0x80, "a jump forward, over the block");
             assert_eq!(rva + bytes.len() - 2, jump);
         }
+    }
+
+    /// The larger record pool fits the title's list of a frame's freed
+    /// records and its free list, and both changed sites are where its
+    /// allocator and layout are.
+    #[test]
+    fn the_record_pool_grows_to_what_the_titles_lists_hold() {
+        let events = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.heap_events)
+            .expect("1.0.2.1 heap_events entry");
+        let r = events.record_pool;
+        assert_eq!((r.stock, r.record), (20_000, 48));
+        // The list at title+0x8F7_1F50: eight bytes, then an index each.
+        assert_eq!(8 + r.most * 4, 0x2_7108);
+        assert!(r.most < 0x1_FFFF, "17 bits set end the free list");
+        assert_eq!(r.laid_out.bytes[0], 0xE8, "a call rel32");
+        let rel = i32::from_le_bytes(r.laid_out.bytes[1..].try_into().unwrap()) as i64;
+        assert_eq!(r.laid_out.rva as i64 + 5 + rel, 0xCC_8170, "the frame heaps' layout");
+        assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= r.taken.rva);
+        assert_eq!((r.taken.rva, r.store), (0x4F3_FC06, 0x4F3_FC13));
     }
 
     /// The turn limit is one `ja rel32` made nops of the same length: the way

@@ -248,7 +248,7 @@ mod native {
         }
 
         #[test]
-        fn compiler_guard_only_accepts_near_null_reads_in_the_compiler_image() {
+        fn compiler_guard_only_accepts_the_compilers_null_faults_in_its_image() {
             unsafe extern "C" {
                 fn larp_compiler_filter(
                     record: *const EXCEPTION_RECORD,
@@ -276,9 +276,18 @@ mod native {
             let other = unsafe { GetModuleHandleW(windows::core::w!("ntdll.dll").as_ptr()) };
             assert!(!other.is_null() && other != image);
             assert!(!accepts(&r, other));
-            for op in [1, 8] {
-                r.ExceptionInformation[0] = op;
-                assert!(!accepts(&r, image));
+            // A write, and code run on a low page.
+            r.ExceptionInformation[0] = 1;
+            assert!(accepts(&r, image));
+            r.ExceptionInformation[0] = 8;
+            assert!(!accepts(&r, image));
+            // The indexed null write, and none of its neighbours.
+            for (access, address, taken) in
+                [(1, 0x2000_000c, true), (0, 0x2000_000c, false), (8, 0x2000_000c, false), (1, 0x2000_0008, false), (1, 0x2000_0010, false)]
+            {
+                r.ExceptionInformation[0] = access;
+                r.ExceptionInformation[1] = address;
+                assert_eq!(accepts(&r, image), taken, "{access} {address:#x}");
             }
             r.ExceptionInformation[0] = 0;
             r.ExceptionInformation[1] = 0x10000;

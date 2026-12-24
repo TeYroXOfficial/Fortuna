@@ -15,7 +15,10 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod ab;
 mod submitzones;
+pub mod commit;
+mod crumbs;
 mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -101,6 +104,7 @@ mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
+mod hairtables;
 mod halves;
 mod host;
 mod indirect;
@@ -124,6 +128,7 @@ mod queues;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
+mod rescue;
 mod residency;
 pub mod resource;
 pub mod root;
@@ -140,6 +145,7 @@ mod shadow;
 mod safecopy;
 mod staging;
 mod ambient;
+mod balance;
 mod mesh_emu;
 mod benchmark;
 #[cfg(feature = "diagnostics")]
@@ -169,6 +175,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use ambient::{LIGHTS, try_light};
 pub use benchmark::{Taken, picture_sizes, take_frames};
 pub use draw::world_drawn_for;
 pub use host::{

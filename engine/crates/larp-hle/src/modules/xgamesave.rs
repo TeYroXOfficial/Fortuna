@@ -36,6 +36,7 @@ use crate::runtime;
 
 mod layout;
 mod order;
+pub mod progress;
 #[cfg(test)]
 mod async_tests;
 #[cfg(test)]
@@ -83,6 +84,8 @@ const AUTOSAVE: &str = "SARC0015";
 const MANUAL_SLOTS: u32 = 15;
 /// The blob with a save's own title and time.
 const HEADER: &str = "Save Game Header";
+/// The blob with the save itself.
+const DATA: &str = "Save Game Data";
 /// Beside a version's manifest: a copy of an autosave put there by
 /// [`keep_autosave`]. A version the title writes has none, so a slot the
 /// player saves into is theirs.
@@ -285,8 +288,50 @@ fn commit_marked(
         write(staged.join(COPY_MARK), b"")?;
     }
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
-    Ok(())
+    rename_again(&staged, &dir.join(format!("v{number}")))
+}
+
+/// Renames the staged version. Windows refuses while any program has a file in
+/// the folder open, and an antivirus looks at new files right then: asked for
+/// again for a second, or what was played since the last save is lost.
+/// After Mandy's 7e985d2ad8 (GPL-3.0).
+fn rename_again(from: &Path, to: &Path) -> std::io::Result<()> {
+    let start = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(5);
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && start.elapsed().as_millis() < 1_000 => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(80));
+            }
+            done => {
+                if done.is_ok() && start.elapsed().as_millis() > 5 {
+                    tracing::info!(ms = start.elapsed().as_millis() as u64, "game save: made once another program had looked at it");
+                }
+                return done;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_save_another_program_looks_at_is_made_once_it_has_looked() {
+    let dir = std::env::temp_dir().join(format!("larp-looked-at-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (from, to) = (dir.join("v1.new"), dir.join("v1"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::write(from.join("0"), b"save").unwrap();
+    let open = std::fs::File::open(from.join("0")).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(open);
+        });
+        rename_again(&from, &to).unwrap();
+    });
+    assert_eq!(std::fs::read(to.join("0")).unwrap(), b"save");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 // As with a new blob, flush an independent copy before committing it: the
@@ -730,6 +775,9 @@ impl Update {
             return io_error!("commit_update", e);
         }
         tracing::debug!(game_slot = self.name.starts_with("SARC"), version = number, blob_count = blobs.len(), "game save: committed container");
+        if self.name.starts_with("SARC") {
+            progress::story_made(&self.name, number);
+        }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
@@ -1279,7 +1327,14 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error!("load_read_base", e))?
         .ok_or(BLOB_NOT_FOUND)?;
-    read_version(&version, names)
+    // Its header alone is read for the load menu.
+    let story = c.name.starts_with("SARC")
+        && names.as_ref().map_or(version.blobs.iter().any(|b| b == DATA), |n| n.iter().any(|b| b == DATA));
+    let blobs = read_version(&version, names)?;
+    if story {
+        progress::story_read(&c.name);
+    }
+    Ok(blobs)
 }
 
 fn read_version(

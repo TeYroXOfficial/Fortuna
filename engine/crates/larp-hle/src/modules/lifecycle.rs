@@ -261,18 +261,20 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     };
     let late = finish.clone();
     // Not on the calling thread: titles hand the suspend to their window
-    // thread and wait for it inside the routine.
+    // thread and wait for it inside the routine. The title's frames go on
+    // while it makes its last save.
     std::thread::spawn(move || {
+        super::xgamesave::progress::before_end();
+        std::thread::spawn(move || {
+            std::thread::sleep(SUSPEND_DEADLINE);
+            late("did not finish suspending in time");
+        });
         larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
         for (_, routine, context) in suspend {
             routine(1, context as *mut c_void);
         }
         finish("suspended");
-    });
-    std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
-        late("did not finish suspending in time");
     });
 }
 

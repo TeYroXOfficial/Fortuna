@@ -113,6 +113,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
     let _ = SITE.set(Site { base, on_mission: g.on_mission_flag, lock: g.script_mutex });
     larp_hle::settings::mission_autosave_ready();
+    larp_hle::modules::xgamesave::progress::can_ask();
 }
 
 /// `LARP_AUTOSAVE_TRIAL=1`: a mission is pretended for 20 s of each minute,
@@ -120,6 +121,27 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 fn trial() -> bool {
     static TRIAL: OnceLock<bool> = OnceLock::new();
     *TRIAL.get_or_init(|| std::env::var("LARP_AUTOSAVE_TRIAL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Asks the title for an autosave as its scripts do: whether it takes it.
+/// Only on the title's own thread.
+fn request(site: &Site) -> bool {
+    let mut results = [0u64; 4];
+    let mut arguments = [0u64; 4];
+    /// What a script's call hands a native.
+    #[repr(C)]
+    struct Call {
+        results: *mut u64,
+        arguments: *mut u64,
+        count: i32,
+        rest: [u32; 13],
+    }
+    // The handler answers through its second pointer.
+    let mut call = Call { results: results.as_mut_ptr(), arguments: arguments.as_mut_ptr(), count: 0, rest: [0; 13] };
+    // SAFETY: the handler checked by `install`, on the title's own
+    // thread as its scripts call it; it reads the call and answers there.
+    unsafe { std::mem::transmute::<usize, extern "system" fn(*mut Call)>(site.base + REQUEST)(&mut call) };
+    arguments[0] & 0xFF != 0
 }
 
 /// Once a frame, on the title's own thread, before its in-game tick.
@@ -137,6 +159,11 @@ pub fn tick() {
         ready: byte(BARRED) == 0
             && unsafe { ((site.base + site.lock) as *const u64).read_volatile() } == LOCK_FREE,
     };
+    use larp_hle::modules::xgamesave::progress;
+    if progress::wants(progress::Now { mission: seen.mission, loading: seen.loading, ready: seen.ready }) {
+        progress::asked(request(site));
+        return;
+    }
     match WATCH.step(now, seen) {
         Act::Nothing => {}
         Act::KeepBefore => {
@@ -149,22 +176,7 @@ pub fn tick() {
             }
         }
         Act::AskAfter => {
-            let mut results = [0u64; 4];
-            let mut arguments = [0u64; 4];
-            /// What a script's call hands a native.
-            #[repr(C)]
-            struct Call {
-                results: *mut u64,
-                arguments: *mut u64,
-                count: i32,
-                rest: [u32; 13],
-            }
-            // The handler answers through its second pointer.
-            let mut call = Call { results: results.as_mut_ptr(), arguments: arguments.as_mut_ptr(), count: 0, rest: [0; 13] };
-            // SAFETY: the handler checked by `install`, on the title's own
-            // thread as its scripts call it; it reads the call and answers there.
-            unsafe { std::mem::transmute::<usize, extern "system" fn(*mut Call)>(site.base + REQUEST)(&mut call) };
-            if arguments[0] & 0xFF != 0 {
+            if request(site) {
                 WATCH.taken();
                 tracing::info!("autosave: the title was asked for one after the mission");
             }

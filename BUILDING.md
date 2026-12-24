@@ -20,7 +20,7 @@ cargo test --locked -p larp-hle --lib
 cargo test --locked -p larp-shader --lib
 ```
 
-`globals_are_registered` and `literal_switches_are_classified` in `cargo test -p larp-shader --test key` are known to fail.
+`globals_are_registered` and `literal_switches_are_classified` in `cargo test -p larp-shader --test key`, `legacy_cache_and_ambient_contract` in `larp-gpu` and, on Radeon, `ray_valid_clamps_negative_tmin_and_rejects_nan_or_negative_tmax_on_gpu` in `larp-shader` are known to fail.
 
 ## Launcher
 

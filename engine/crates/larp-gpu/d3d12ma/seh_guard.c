@@ -15,11 +15,17 @@ typedef struct LarpCompilerFault {
 // Also exercised with synthetic records by Rust tests. Only the known
 // amdxc64 near-null read (e.g. 0x8) qualifies. Leave writes, execution,
 // noncontinuable exceptions and faults in application code to Windows.
+// A read (0) or write (1) of the first pages, or the write AMD's compiler makes through a null base
+// with an index (seen on an RX 6000; Voidopcode / Vilocity 54483047be, GPL-3.0-or-later).
+static int compiler_fault(ULONG_PTR access, ULONG_PTR address) {
+    return (access <= 1 && address < 0x10000) || (access == 1 && address == 0x2000000c);
+}
+
 int larp_compiler_filter(const EXCEPTION_RECORD *record, HMODULE compiler, LarpCompilerFault *fault) {
     MEMORY_BASIC_INFORMATION region;
     if (!compiler || !record || record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
         record->ExceptionFlags != 0 || record->NumberParameters < 2 ||
-        record->ExceptionInformation[0] != 0 || record->ExceptionInformation[1] >= 0x10000 ||
+        !compiler_fault(record->ExceptionInformation[0], record->ExceptionInformation[1]) ||
         !VirtualQuery(record->ExceptionAddress, &region, sizeof(region)) ||
         region.Type != MEM_IMAGE || region.AllocationBase != (void *)compiler) {
         return EXCEPTION_CONTINUE_SEARCH;

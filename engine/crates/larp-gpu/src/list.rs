@@ -196,6 +196,7 @@ fn with_back_state(back: &mut Recorded, f: impl FnOnce(&crate::host::HostList, &
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU, flushing any pending emulated mesh batch first.
+#[track_caller]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let this = thin::for_external(this);
     if this.is_null() {
@@ -258,6 +259,7 @@ impl std::ops::Deref for Borrowed {
 
 /// A recording method borrows only until its next call on this list.
 #[inline]
+#[track_caller]
 fn recording_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let this = thin::for_external(this);
     if this.is_null() {
@@ -1778,7 +1780,10 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            // The hair's tables are read now, not at the submission.
+            if !crate::hairtables::read_now(list, dst.resource as usize, staging, data, bytes as usize) {
+                list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            }
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();

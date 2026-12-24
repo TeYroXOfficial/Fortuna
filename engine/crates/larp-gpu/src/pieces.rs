@@ -783,10 +783,20 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
+    // Handed out with its bytes not on their way up, it would stay unfilled
+    // for good (Vilocity a8fcc9f0d6, GPL-3.0): the title memory serves it.
+    if !go_up(address, id, system, len, 0) {
+        if let Some(s) = state().as_mut()
+            && s.current(address, id).is_some()
+        {
+            s.release(address);
+        }
+        add(REFUSED, 1);
+        return None;
+    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -834,17 +844,17 @@ fn read_system(system: usize, into: &mut [u8]) -> bool {
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`. Only publish if the same piece is still live
-/// after preparing the upload.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// after preparing the upload. Whether they are queued (or there are none).
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) -> bool {
     if len == 0 {
-        return;
+        return true;
     }
     let mut reservation = reserve(&PENDING, &DRAINED, len as u64, || add(WAITS, 1));
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        return;
+        return false;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
@@ -852,9 +862,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         add(UNREADABLE, 1);
     }
     let g = state();
-    let Some(s) = g.as_ref() else { return };
-    let Some(piece) = s.current(address, id) else { return };
-    let Some(destination) = s.buffers.get(&piece.slot) else { return };
+    let Some(s) = g.as_ref() else { return false };
+    let Some(piece) = s.current(address, id) else { return false };
+    let Some(destination) = s.buffers.get(&piece.slot) else { return false };
     let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to: destination.resource.clone(),
@@ -866,6 +876,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     // Do not let release or reuse intervene between validation and publication.
     reservation.publish(copy, piece.span.clone());
     drop(g);
+    true
 }
 
 /// Only queued bytes leave with a drain. Other producers may still be

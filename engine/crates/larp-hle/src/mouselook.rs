@@ -306,7 +306,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if changed {
         tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
     }
+    crate::benchfly::tour::LOOKS[0].fetch_add(1, Ordering::Relaxed);
     if block_locked {
+        crate::benchfly::tour::LOOKS[1].fetch_add(1, Ordering::Relaxed);
         if locked {
             discard_raw();
         }

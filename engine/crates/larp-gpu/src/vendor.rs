@@ -65,6 +65,19 @@ impl GpuFamily {
     }
 }
 
+/// Pixel programs excluded from `kills_go_on` by default on native AMD hosts beyond RDNA 2:
+/// the five RDNA hang shaders (`vodka-rdna` #63 / v1.3.3) plus the #1928 glass shader.
+/// Left off under Wine (`vodka-rdna` #87), where RADV handles them without device removal
+/// and excluding `b37565055f2f7d3b` causes glass sparkles and black frames.
+const NATIVE_AMD_KILL_EXCLUSIONS: [u64; 6] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+    0xc5d4_ff74_b695_d1f2,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TranslatorPolicy {
     pub wine: bool,
@@ -111,9 +124,9 @@ impl TranslatorPolicy {
             // Per-program profiles and fast float math measured on an RX 6800 (RDNA 2 only).
             rdna2_tuning: switch("LARP_RDNA2_TUNING", native_amd && family == GpuFamily::Rdna2),
             uniform_first_lane: enabled("LARP_UNIFORM_FIRST_LANE"),
-            // #1928 and VGLALALA's vodka-rdna #87: native glass only.
+            // #1928 and VGLALALA's vodka-rdna #63 / #87: native AMD beyond RDNA 2 only.
             kill_exclusions: if native_amd && family != GpuFamily::Rdna2 {
-                &[0xc5d4_ff74_b695_d1f2]
+                &NATIVE_AMD_KILL_EXCLUSIONS
             } else {
                 &[]
             },
@@ -170,6 +183,11 @@ impl TranslationProfile {
     }
 }
 
+/// The screen probes' gather and the irradiance cache's, with the far field.
+pub(crate) fn rt_gather(hash: &str) -> bool {
+    matches!(hash, "3592426e3e9142d8" | "b58eb3ca6ee46427")
+}
+
 pub(crate) struct HostPolicy {
     pub translator: TranslatorPolicy,
     pub translation_supported: bool,
@@ -198,6 +216,11 @@ pub(crate) struct HostPolicy {
     pub compact_prebuilt_rt: bool,
     pub keep_updatable_rt_whole: bool,
     pub order_rt_position_copies: bool,
+    /// The most builds between two UAV barriers; 0: only where they must wait.
+    pub rt_max_concurrent_builds: u32,
+    pub stage_post_build_in_vram: bool,
+    /// Full barriers around the two far-field gathers ([`rt_gather`]).
+    pub fence_rt_gathers: bool,
     // Snapshot for reporting. The translator owns this switch and its override.
     pub bvh_fences: bool,
 }
@@ -272,7 +295,28 @@ impl HostPolicy {
                 _ => native_nvidia,
             },
             keep_updatable_rt_whole: nvidia_wine,
-            order_rt_position_copies: nvidia_wine,
+            // Vodka #4910: long runs of builds, or builds beside the position copies, can hang
+            // an RX 6000. Its #4979: the same limits can hang RDNA 3 and 4, so nowhere else.
+            order_rt_position_copies: match setting("LARP_RT_ORDER_POSITION_COPIES").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => nvidia_wine || family == GpuFamily::Rdna2,
+            },
+            rt_max_concurrent_builds: setting("LARP_RT_MAX_BATCH")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(if family == GpuFamily::Rdna2 { 4 } else { 0 }),
+            stage_post_build_in_vram: match setting("LARP_RT_STAGE_POST_BUILD").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => family == GpuFamily::Rdna2,
+            },
+            // RDNA 2 to 4 cards stopped in these two dispatches (0x887A0006); a barrier orders
+            // work and changes no picture.
+            fence_rt_gathers: match setting("LARP_RT_GATHER_BARRIER").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => !wine && matches!(family, GpuFamily::Rdna2 | GpuFamily::Rdna3 | GpuFamily::Rdna4),
+            },
             bvh_fences: amd,
         }
     }
@@ -322,6 +366,9 @@ impl HostPolicy {
             (self.compact_prebuilt_rt, "compact-prebuilt-rt"),
             (self.keep_updatable_rt_whole, "whole-updatable-rt"),
             (self.order_rt_position_copies, "order-position-copies"),
+            (self.rt_max_concurrent_builds != 0, "short-build-runs"),
+            (self.stage_post_build_in_vram, "stage-post-build-in-vram"),
+            (self.fence_rt_gathers, "fence-rt-gathers"),
             (self.bvh_fences, "bvh-fences"),
             (emit::heap_first_lane_enabled(), "heap-first-lane"),
             (emit::coherent_views_enabled(), "coherent-views"),
@@ -785,11 +832,34 @@ mod tests {
                     p.limit_pager_budget,
                     p.whole_buffers,
                     p.keep_updatable_rt_whole,
-                    p.order_rt_position_copies,
                 ] {
                     assert_eq!(flag, nv && wine);
                 }
+                let rdna2 = amd && id == 0x73df;
+                assert_eq!(p.order_rt_position_copies, rdna2 || (nv && wine));
+                assert_eq!(p.stage_post_build_in_vram, rdna2);
+                assert_eq!(p.fence_rt_gathers, amd && !wine && id != 0xffff);
+                assert_eq!(p.rt_max_concurrent_builds, if rdna2 { 4 } else { 0 });
             }
+        }
+    }
+
+    #[test]
+    fn rt_build_switches_win_and_invalid_ones_keep_the_defaults() {
+        for (pci, id, order, batch, stage, expected) in [
+            (AMD, 0x73bf, " 0 ", "0", " 0 ", (false, 0, false)),
+            (AMD, 0x73bf, "auto", "-1", "auto", (true, 4, true)),
+            (AMD, 0x744c, "0", " 8 ", " 1 ", (false, 8, true)),
+            (AMD, 0x7550, "1", "0", "auto", (true, 0, false)),
+            (NVIDIA, 0x2684, "1", "2", "1", (true, 2, true)),
+        ] {
+            let p = HostPolicy::detect(Vendor::from(pci), id, "", false, || None, |key| match key {
+                "LARP_RT_ORDER_POSITION_COPIES" => Ok(order.into()),
+                "LARP_RT_MAX_BATCH" => Ok(batch.into()),
+                "LARP_RT_STAGE_POST_BUILD" => Ok(stage.into()),
+                _ => Err(VarError::NotPresent),
+            });
+            assert_eq!((p.order_rt_position_copies, p.rt_max_concurrent_builds, p.stage_post_build_in_vram), expected);
         }
     }
 
@@ -914,6 +984,27 @@ mod tests {
     }
 
     #[test]
+    fn native_amd_kill_exclusions_apply_off_wine_and_beyond_rdna2() {
+        assert!(NATIVE_AMD_KILL_EXCLUSIONS.windows(2).all(|w| w[0] < w[1]));
+        for (vendor, device, wine, expected) in [
+            (Vendor::Amd, 0x744c, false, NATIVE_AMD_KILL_EXCLUSIONS.as_slice()),
+            (Vendor::Amd, 0x7550, false, NATIVE_AMD_KILL_EXCLUSIONS.as_slice()),
+            (Vendor::Amd, 0x731f, false, NATIVE_AMD_KILL_EXCLUSIONS.as_slice()),
+            (Vendor::Amd, 0x744c, true, &[]),
+            (Vendor::Amd, 0x7550, true, &[]),
+            (Vendor::Amd, 0x73df, false, &[]),
+            (Vendor::Nvidia, 0x2484, false, &[]),
+            (Vendor::Intel, 0x56a0, false, &[]),
+        ] {
+            let policy = HostPolicy::defaults(vendor, device, "", wine, || None);
+            assert_eq!(
+                policy.translator.kill_exclusions, expected,
+                "vendor={vendor:?} device={device:#06x} wine={wine}"
+            );
+        }
+    }
+
+    #[test]
     fn tool_and_runtime_publish_same_settings() {
         const CHILD: &str = "TEST_TRANSLATION_FIXTURE";
         if let Ok(name) = std::env::var(CHILD) {
@@ -934,10 +1025,16 @@ mod tests {
             assert_eq!(simulated.facts.rdna2_tuning, profile == AmdRdna2);
             assert_eq!(simulated.facts.loop_exit, matches!(profile, Amd | AmdRdna2 | AmdRdna4));
             assert!(!simulated.facts.uniform_first_lane);
-            let excluded: &[u64] = if matches!(profile, Amd | AmdRdna4) { &[0xc5d4_ff74_b695_d1f2] } else { &[] };
+            let excluded: &[u64] = if matches!(profile, Amd | AmdRdna4) {
+                &NATIVE_AMD_KILL_EXCLUSIONS
+            } else {
+                &[]
+            };
             assert_eq!(simulated.facts.kill_exclusions, excluded);
             assert_eq!(simulated.kills.as_deref(), match profile {
-                Amd | AmdRdna4 => Some("all-but:c5d4ff74b695d1f2"),
+                Amd | AmdRdna4 => Some(
+                    "all-but:35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a,c5d4ff74b695d1f2"
+                ),
                 AmdWine => Some("all"),
                 Nvidia | AmdRdna2 => None,
             });
@@ -1398,6 +1495,7 @@ mod tests {
             ),
             ("shader/emit/shader/nonuniform.rs", "lower::host_is_amd(),"),
             ("shader/emit/shader/nonuniform.rs", "lower::host_is_rdna2(),"),
+            ("shader/emit/shader.rs", "&& super::host_is_amd()"),
             ("shader/emit/shader.rs", "pub fn set_view_heap_limit(null_slot: u32) {"),
             ("shader/emit/shader.rs", "pub fn set_view_title_limit(null_slot: u32) {"),
             ("pipeline/samplers.rs", ".is_ok_and(|d| d.VendorId == 0x10de)"),

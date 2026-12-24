@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, VirtualAlloc, VirtualFree};
+use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
 
 /// The host's page.
 const PAGE: usize = 4096;
@@ -137,11 +137,11 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let started = std::time::Instant::now();
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
-    let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+    let done = unsafe { crate::commit::commit(from, to - from, PROTECT.load(Relaxed) as u32) };
     COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     COUNTS[COMMITS].fetch_add(1, Relaxed);
-    if done.is_null() {
-        let error = std::io::Error::last_os_error();
+    if let Err(code) = done {
+        let error = std::io::Error::from_raw_os_error(code as i32);
         COUNTS[3].fetch_add(1, Relaxed);
         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
         return;
@@ -219,7 +219,7 @@ fn install() {
         // SAFETY: a page of the heap's reservation. No lock is taken: a
         // free giving the same page back at this moment leaves it to fault
         // once more.
-        if unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
+        if unsafe { crate::commit::commit(page, PAGE, PROTECT.load(Relaxed) as u32) }.is_err() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         if COUNTS[2].fetch_add(1, Relaxed) < 8 {

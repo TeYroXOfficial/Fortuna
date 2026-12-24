@@ -556,6 +556,14 @@ pub(super) fn profile_file_digest() -> Option<[u8; 32]> {
     env_profiles().file_digest
 }
 
+/// On RDNA 2, sharing lane masks between blocks in the irradiance cache can make ShadeVerify
+/// reject too many probes: value placement (`bitcode::opt::values`) leaves these two alone.
+pub(super) fn local_lane_masks() -> bool {
+    super::host_is_amd()
+        && super::host_is_rdna2()
+        && matches!(current_hash(), 0xa53a_7977_fe76_2268 | 0x5a51_983c_7d66_607b)
+}
+
 /// The resolved optimization profile for program hash `h`.
 /// Returns `OptProfile::Auto` for `h == 0` (synthetic modules outside `enter_hash`).
 pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
@@ -1246,14 +1254,19 @@ const COMPUTE_LOOP_LIMITS: &[(u64, u32)] = &[
     (0xba8d_7e91_86d1_3c60, 256),
 ];
 
-/// The loop limit program `h` has of its own ([`COMPUTE_LOOP_LIMITS`]); `LARP_LOOP_LIMITS=0`
+/// The wind and fire mesh program: more than 256 fire records reach its loop, and lanes stopped
+/// at the general mesh limit leave the group before its barrier, which hung RX 6000 cards after
+/// a teleport (jaxe, release/RX6000.md, GPL-3.0-or-later).
+const MESH_LOOP_LIMITS: &[(u64, u32)] = &[(0x6308_3c77_7948_927a, 1 << 12)];
+
+/// The loop limit program `h` has of its own ([`COMPUTE_LOOP_LIMITS`], [`MESH_LOOP_LIMITS`]); `LARP_LOOP_LIMITS=0`
 /// leaves every program at the general one.
 pub(crate) fn compute_loop_limit_of(h: u64) -> Option<u32> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("LARP_LOOP_LIMITS").map_or(true, |v| v.trim() != "0")) {
         return None;
     }
-    COMPUTE_LOOP_LIMITS.iter().find(|e| e.0 == h).map(|e| e.1)
+    COMPUTE_LOOP_LIMITS.iter().chain(MESH_LOOP_LIMITS).find(|e| e.0 == h).map(|e| e.1)
 }
 
 /// Programs whose dead old values (`super::dead_old`) are dropped by default on RDNA 2: each

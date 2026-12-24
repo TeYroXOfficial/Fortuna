@@ -79,6 +79,8 @@ pub fn run(
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: one run's memory map).
+    // The record pool's few instructions are kept, to compare before they change.
+    let record_room = crate::record_room::plan(&prepared);
     drop(prepared);
     drop(original);
     larp_hle::runtime::set_main_image(image.base());
@@ -289,6 +291,23 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
+    if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|value| value.trim() == "0") {
+        tracing::info!("script guard off");
+    } else if larp_loader::enable_script_guard(&hash, image.base()) {
+        larp_hle::modules::d3d12x::notices_from(larp_loader::script_guard_notice);
+        tracing::info!("script guard on");
+    } else {
+        tracing::info!("script guard off: not the title image it knows");
+    }
+    // This layer does not track the title's storage queue: the report says unknown.
+    larp_loader::report_script_faults(&hash, image.base(), || None);
+    // An unchecked kind lookup on the title screen (larpcity/larp #2801, #4606). It acts only on
+    // the one read that would end the process.
+    if std::env::var_os("LARP_KIND_LOOKUP_GUARD").is_none_or(|value| value != "0")
+        && larp_loader::enable_kind_lookup_guard(&hash, image.base())
+    {
+        tracing::info!("kind lookup guard enabled (LARP_KIND_LOOKUP_GUARD=0 turns it off)");
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
@@ -298,7 +317,9 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    crate::scene_queue::room(&hash, image.base());
     crate::subrender::recording_threads(&hash, image.base());
+    crate::phase_room::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     if std::env::var("LARP_RECORD_SET_GUARD").as_deref() == Ok("1") {
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
@@ -311,6 +332,11 @@ pub fn run(
     crate::hooks::capacities(&hash, image.base());
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };
+    crate::gamefixes::install(&hash, image.base());
+    crate::titlefixes::install(&hash, image.base(), image.info().size_of_image as usize);
+    crate::entry_type::install(&hash, image.base());
+    crate::gone_objects::install(&hash, image.base());
+    crate::scene_queue::count(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -341,7 +367,9 @@ pub fn run(
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::gi_lighting_grid(&hash, image.base());
-    crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
+    if !crate::scene_queue::has_room() {
+        crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
+    }
     crate::weather::install(&hash, image.base());
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
@@ -350,6 +378,10 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    if let Some(plan) = record_room {
+        // SAFETY: the image loaded from the file the plan was read from; no title thread runs yet.
+        unsafe { plan.install(&image) };
+    }
     crate::heap_events::heap_events(&hash, image.base());
     // Hair in the sun's hair tile shadows (LARP_HAIR_TILE_SHADOWS=off leaves it out); the
     // title's bytes are compared first. No title thread runs yet.

@@ -221,7 +221,7 @@ pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
     // Never make the device from a sample (NoMesh).
     crate::host::host_if_initialized().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: known_budget(system, asked),
         system,
         used,
     })
@@ -230,7 +230,14 @@ pub(crate) fn fresh_figures() -> Option<Figures> {
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().figures
+    // A system that says a budget of 0 does not know it: no card is full for that.
+    // (Voidopcode / Vilocity 19a19cb8bb.)
+    pressure_figures(look().figures)
+}
+
+/// The budget to go by: the lower of the system's and the launch's, where 0 is none.
+fn known_budget(system: u64, asked: u64) -> u64 {
+    [system, asked].into_iter().filter(|&b| b != 0).min().unwrap_or(0)
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -745,6 +752,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         rt_transient = mb(rt.transient),
         rt_live_tables = mb(rt.live_tables),
         compact_unread = rt.compact_unread,
+        tile_sends = crate::sparse::sends(),
         compacted = rt.compacted,
         compacted_from_mb = mb(rt.compacted_from),
         compacted_to_mb = mb(rt.compacted_to),
@@ -1044,6 +1052,17 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn a_budget_of_0_is_not_known_and_bounds_nothing() {
+        assert_eq!(known_budget(0, 0), 0);
+        assert!(pressure_figures(Some(Figures { budget: 0, system: 0, used: 3 << 30 })).is_none());
+        // The launch's budget holds without the system's.
+        assert_eq!(known_budget(0, 6 << 30), 6 << 30);
+        assert_eq!(known_budget(7 << 30, 0), 7 << 30);
+        assert_eq!(known_budget(7 << 30, 6 << 30), 6 << 30);
+        assert_eq!(known_budget(7 << 30, 8 << 30), 7 << 30);
+    }
 
     #[test]
     fn zero_budget_skips_pressure_sampling_but_keeps_refusals() {

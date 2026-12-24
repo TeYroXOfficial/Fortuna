@@ -26,6 +26,7 @@ use crate::hostmem::Pool;
 
 mod cardwait;
 mod sweepfree;
+mod listtypes;
 pub(crate) mod sendprep;
 
 /// Resource states without the console's own bits (compression hints from
@@ -3932,7 +3933,11 @@ pub(crate) struct HostList {
     barrier_marks: Mutex<crate::barriers::Marks>,
     /// Whether any deferred emulated mesh draws are queued on this list.
     mesh_emu_holding: std::sync::atomic::AtomicBool,
+    /// Whether a batch waited for the unordered writes before it and nothing but batches was
+    /// recorded since: the arguments of the next one need no second wait.
+    mesh_emu_args_settled: std::sync::atomic::AtomicBool,
     mesh_emu_used: std::sync::atomic::AtomicBool,
+    mesh_emu_hwm_copy: std::sync::atomic::AtomicU8,
     /// This list's count of emulated mesh slots ([`crate::mesh_emu::Buffers::slot_for`]).
     mesh_emu_next: std::sync::atomic::AtomicUsize,
     ambient_used: std::sync::atomic::AtomicBool,
@@ -7136,11 +7141,20 @@ struct Deferred {
     /// `INDIRECT_ARGUMENT` (`indirect`) on this command list so we never
     /// emit per-draw `-> COMMON` full-pipeline drains; transitioned back to
     /// `COMMON` once in `HostList::close()`.
-    mesh_emu_out_srv: u64,
+    mesh_emu_arena_srv: u8,
+    mesh_emu_arena_ind_arg: u8,
+    mesh_emu_arena_idx: usize,
+    /// How far each output arena is full, for those in `mesh_emu_batch_arenas`.
+    mesh_emu_arena_cursors: [u64; crate::mesh_emu::ARENA_COUNT],
+    /// The output arenas the open batch writes, a bit each.
+    mesh_emu_batch_arenas: u8,
+    mesh_emu_hwm_uav: bool,
     mesh_emu_ind_arg: u64,
     mesh_emu_map_srv: u64,
     mesh_emu_compact_read: u64,
     mesh_emu_batch: Vec<crate::mesh_emu::PendingMeshDraw>,
+    /// Batches before the open one, begun and not drawn yet.
+    mesh_emu_held: crate::mesh_emu::Held,
     mesh_emu_batch_mask: u64,
     mesh_emu_om_tail: Vec<crate::mesh_emu::OmChange>,
 }
@@ -7248,11 +7262,17 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
-            mesh_emu_out_srv,
+            mesh_emu_arena_srv,
+            mesh_emu_arena_ind_arg,
+            mesh_emu_arena_idx,
+            mesh_emu_arena_cursors: _,
+            mesh_emu_batch_arenas,
+            mesh_emu_hwm_uav,
             mesh_emu_ind_arg,
             mesh_emu_map_srv,
             mesh_emu_compact_read,
             mesh_emu_batch,
+            mesh_emu_held,
             mesh_emu_batch_mask,
             mesh_emu_om_tail,
         } = self;
@@ -7284,11 +7304,16 @@ impl Deferred {
         fed_reads.reuse();
         *ends_at_write = false;
         give_peer_uploads(peer_uploads);
-        *mesh_emu_out_srv = 0;
+        *mesh_emu_arena_srv = 0;
+        *mesh_emu_arena_ind_arg = 0;
+        *mesh_emu_arena_idx = 0;
+        *mesh_emu_batch_arenas = 0;
+        *mesh_emu_hwm_uav = false;
         *mesh_emu_ind_arg = 0;
         *mesh_emu_map_srv = 0;
         *mesh_emu_compact_read = 0;
         mesh_emu_batch.clear();
+        *mesh_emu_held = crate::mesh_emu::Held::default();
         *mesh_emu_batch_mask = 0;
         mesh_emu_om_tail.clear();
     }
@@ -10687,7 +10712,9 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
                 mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_args_settled: std::sync::atomic::AtomicBool::new(false),
                 mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_hwm_copy: std::sync::atomic::AtomicU8::new(u8::MAX),
                 mesh_emu_next: std::sync::atomic::AtomicUsize::new(0),
                 ambient_used: std::sync::atomic::AtomicBool::new(false),
                 mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
@@ -13335,8 +13362,9 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            self.with_queue(queue, |q| unsafe { crate::residency::execute(q, lists) });
+            let lists = listtypes::typed_for_queue(queue, lists);
+            // SAFETY: closed lists and our queue, each of its type.
+            self.with_queue(queue, |q| unsafe { crate::residency::execute(q, &lists) });
             crate::pacer::sent();
         }
         #[cfg(feature = "diagnostics")]
@@ -13374,8 +13402,9 @@ impl Host {
             match action {
                 GroupAction::ExecuteAndSignal(a, b) => {
                     crate::cardzones::sending(self, queue);
-                    // SAFETY: closed lists and our queue.
-                    self.with_queue(queue, |q| unsafe { crate::residency::execute(q, &lists[a..b]) });
+                    let group = listtypes::typed_for_queue(queue, &lists[a..b]);
+                    // SAFETY: closed lists and our queue, each of its type.
+                    self.with_queue(queue, |q| unsafe { crate::residency::execute(q, &group) });
                     crate::pacer::sent();
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
@@ -14563,6 +14592,18 @@ impl Host {
             let (mark, marks) = submission_marks(&marks, fence, split_prelude);
             if mesh_emu_used {
                 self.mesh_emu_fence[queue].store(fence, Ordering::Relaxed);
+                if let Some(bufs) = crate::mesh_emu::buffers() {
+                    for run in runs {
+                        let slot = run.mesh_emu_hwm_copy.swap(u8::MAX, Ordering::Relaxed);
+                        if slot != u8::MAX {
+                            bufs.mark_hwm_copied(slot, fence);
+                        }
+                    }
+                    if queue == crate::queues::GRAPHICS {
+                        // SAFETY: valid D3D12 fence on the graphics queue.
+                        bufs.poll_hwm(unsafe { self.fences[queue].GetCompletedValue() });
+                    }
+                }
             }
             if ambient_used {
                 self.ambient_fence[queue].store(fence, Ordering::Relaxed);
@@ -15334,21 +15375,49 @@ impl HostList {
     /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
     /// would collide or the batch reached `RING` items.
     pub(crate) fn mesh_emu_push(&self, mut item: crate::mesh_emu::PendingMeshDraw) {
+        let Some(bufs) = crate::mesh_emu::buffers() else {
+            return;
+        };
         let bit = 1u64 << item.slot_index;
+        let needed = item.output_bytes.max(crate::mesh_emu::ARENA_ALIGN);
         let mut d = self.deferred();
-        if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit() {
+        let ends = (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit();
+        // Room in an arena the batch writes, else one more arena: a full one does not end the batch.
+        let mut place = None;
+        if !d.mesh_emu_batch.is_empty() && !ends {
+            place = crate::mesh_emu::arena_with_room(&d.mesh_emu_arena_cursors, d.mesh_emu_batch_arenas, needed, bufs.arena_bytes);
+            if place.is_none() {
+                place = crate::mesh_emu::batch_next_arena(
+                    bufs, d.mesh_emu_arena_idx, d.mesh_emu_batch_arenas, d.mesh_emu_held.last_outputs());
+            }
+        }
+        if !d.mesh_emu_batch.is_empty() && place.is_none() {
+            if !ends {
+                crate::mesh_emu::STAT_ARENA_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+            }
+            if crate::mesh_emu::counting() {
+                crate::mesh_emu::count_end(std::panic::Location::caller(), d.mesh_emu_batch.len());
+            }
             let mut items = std::mem::take(&mut d.mesh_emu_batch);
             let mut tail = std::mem::take(&mut d.mesh_emu_om_tail);
+            let mut held = std::mem::take(&mut d.mesh_emu_held);
+            // The way may have changed since the batch began (`crate::ab`).
+            let overlap = crate::mesh_emu::may_overlap(bufs, d.mesh_emu_batch_arenas);
             d.mesh_emu_batch_mask = 0;
             drop(d);
             if !items.is_empty() || !tail.is_empty() {
                 self.trace_close(|| format!("mesh batch flush={} items={} tail={}", self.mesh_emu_flush_gen(), items.len(), tail.len()));
-            crate::mesh_emu::flush_batch(self, &items, &tail);
+                if overlap || !held.is_empty() {
+                    crate::mesh_emu::overlap_batch(self, &mut held, &mut items, &mut tail, !overlap);
+                } else {
+                    crate::mesh_emu::flush_batch(self, &items, &tail);
+                }
                 self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
             }
             items.clear();
             tail.clear();
             d = self.deferred();
+            d.mesh_emu_held = held;
             if d.mesh_emu_batch.is_empty() && d.mesh_emu_batch.capacity() < items.capacity() {
                 d.mesh_emu_batch = items;
             }
@@ -15356,6 +15425,18 @@ impl HostList {
                 d.mesh_emu_om_tail = tail;
             }
         }
+        if d.mesh_emu_batch.is_empty() {
+            d.mesh_emu_batch_arenas = 0;
+        }
+        let at = place.unwrap_or_else(|| crate::mesh_emu::batch_first_arena(bufs, d.mesh_emu_held.last_outputs()));
+        if d.mesh_emu_batch_arenas & (1 << at) == 0 {
+            d.mesh_emu_batch_arenas |= 1 << at;
+            d.mesh_emu_arena_cursors[at] = 0;
+        }
+        d.mesh_emu_arena_idx = at;
+        item.arena_index = at;
+        item.output_va = bufs.arena(at).output_va + d.mesh_emu_arena_cursors[at];
+        d.mesh_emu_arena_cursors[at] = d.mesh_emu_arena_cursors[at].saturating_add(needed);
         if !d.mesh_emu_om_tail.is_empty() {
             item.pre_om = std::mem::take(&mut d.mesh_emu_om_tail);
         }
@@ -15380,19 +15461,43 @@ impl HostList {
     }
 
     /// Flushes any queued emulated mesh draws into `self.list` in 3 GPU phases.
+    ///
+    /// Asked before anything else is recorded: what comes may write arguments, so the batch after
+    /// it waits again.
+    #[track_caller]
     pub(crate) fn flush_mesh_emu(&self) {
-        if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
-            return;
+        if self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
+            if crate::mesh_emu::counting() {
+                crate::mesh_emu::count_end(std::panic::Location::caller(), self.deferred().mesh_emu_batch.len());
+            }
+            self.flush_mesh_emu_held();
         }
-        let (mut items, mut tail) = {
+        self.mesh_emu_args_settled.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the batch being recorded must wait for the unordered writes before it; the next
+    /// batch need not, unless something else is recorded in between.
+    pub(crate) fn mesh_emu_args_wait(&self) -> bool {
+        !self.mesh_emu_args_settled.swap(true, Ordering::Relaxed) || crate::mesh_emu::args_wait_always()
+    }
+
+    fn flush_mesh_emu_held(&self) {
+        let (mut items, mut tail, mut held) = {
             let mut d = self.deferred();
             d.mesh_emu_batch_mask = 0;
             (
                 std::mem::take(&mut d.mesh_emu_batch),
                 std::mem::take(&mut d.mesh_emu_om_tail),
+                std::mem::take(&mut d.mesh_emu_held),
             )
         };
-        if !items.is_empty() || !tail.is_empty() {
+        if !held.is_empty() || crate::mesh_emu::buffers().is_some_and(crate::mesh_emu::overlap_fits) {
+            if !items.is_empty() || !tail.is_empty() || !held.is_empty() {
+                self.trace_close(|| format!("mesh batch flush={} items={} tail={}", self.mesh_emu_flush_gen(), items.len(), tail.len()));
+                crate::mesh_emu::overlap_batch(self, &mut held, &mut items, &mut tail, true);
+                self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if !items.is_empty() || !tail.is_empty() {
             self.trace_close(|| format!("mesh batch flush={} items={} tail={}", self.mesh_emu_flush_gen(), items.len(), tail.len()));
             crate::mesh_emu::flush_batch(self, &items, &tail);
             self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
@@ -15413,29 +15518,50 @@ impl HostList {
     }
 
     // One deferred-state lock per batch. mesh_emu_push flushes before reusing a slot.
-    pub(crate) fn mesh_batch_states(&self, out: u64, indirect: u64, compact: u64) -> [u64; 3] {
+    /// `arena_idx`: the arena whose arguments the batch uses; `outputs`: the arenas it writes, a bit
+    /// each. First of the answer: which of those this list has used already.
+    pub(crate) fn mesh_batch_states(&self, arena_idx: usize, outputs: u8, uses_indirect: bool, compact: u64, uses_hwm: bool) -> (u8, bool, u64, bool) {
         self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let arena_bit = 1u8 << arena_idx;
         let mut d = self.deferred();
-        let before = [d.mesh_emu_out_srv, d.mesh_emu_ind_arg, d.mesh_emu_compact_read];
-        d.mesh_emu_out_srv |= out;
-        d.mesh_emu_ind_arg |= indirect;
+        let arena_before = d.mesh_emu_arena_srv;
+        let arena_ind_before = (d.mesh_emu_arena_ind_arg & arena_bit) != 0;
+        let compact_before = d.mesh_emu_compact_read;
+        let hwm_before = d.mesh_emu_hwm_uav;
+        d.mesh_emu_arena_srv |= outputs;
+        if uses_indirect {
+            d.mesh_emu_arena_ind_arg |= arena_bit;
+        }
         d.mesh_emu_compact_read |= compact;
-        before
+        if uses_hwm {
+            d.mesh_emu_hwm_uav = true;
+        }
+        (arena_before, arena_ind_before, compact_before, hwm_before)
     }
 
-    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `output`
-    /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
+    /// Returns the current D3D12 state of `mesh_emu` output arena `arena_idx`
+    /// on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
     /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
-    pub(crate) fn mesh_emu_take_output(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+    pub(crate) fn mesh_emu_take_arena(&self, arena_idx: usize) -> D3D12_RESOURCE_STATES {
         self.mesh_emu_used.store(true, Ordering::Relaxed);
-        let bit = 1u64 << idx;
+        let bit = 1u8 << arena_idx;
         let mut d = self.deferred();
-        if (d.mesh_emu_out_srv & bit) != 0 {
+        if (d.mesh_emu_arena_srv & bit) != 0 {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
         } else {
-            d.mesh_emu_out_srv |= bit;
+            d.mesh_emu_arena_srv |= bit;
             D3D12_RESOURCE_STATE_COMMON
         }
+    }
+
+    /// Returns `true` if `hwm_gpu` is already in `UNORDERED_ACCESS` on this list,
+    /// otherwise marks it as `UNORDERED_ACCESS` and returns `false` (caller transitions `COMMON -> UAV`).
+    pub(crate) fn mesh_emu_take_hwm(&self) -> bool {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let mut d = self.deferred();
+        let before = d.mesh_emu_hwm_uav;
+        d.mesh_emu_hwm_uav = true;
+        before
     }
 
     /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `indirect`
@@ -15483,41 +15609,77 @@ impl HostList {
     /// Transitions all `mesh_emu` buffers touched by this recording back to
     /// `COMMON` in a single batched `ResourceBarrier` call at list close.
     fn mesh_emu_common(&self) {
-        let (out_mask, ind_mask, map_mask, compact_mask) = {
+        let (arena_mask, arena_ind_mask, hwm_uav, ind_mask, map_mask, compact_mask) = {
             let mut d = self.deferred();
             let masks = (
-                d.mesh_emu_out_srv,
+                d.mesh_emu_arena_srv,
+                d.mesh_emu_arena_ind_arg,
+                d.mesh_emu_hwm_uav,
                 d.mesh_emu_ind_arg,
                 d.mesh_emu_map_srv,
                 d.mesh_emu_compact_read,
             );
-            d.mesh_emu_out_srv = 0;
+            d.mesh_emu_arena_srv = 0;
+            d.mesh_emu_arena_ind_arg = 0;
+            d.mesh_emu_hwm_uav = false;
             d.mesh_emu_ind_arg = 0;
             d.mesh_emu_map_srv = 0;
             d.mesh_emu_compact_read = 0;
             masks
         };
-        if (out_mask | ind_mask | map_mask | compact_mask) == 0 {
+        if (arena_mask | arena_ind_mask) == 0 && !hwm_uav && (ind_mask | map_mask | compact_mask) == 0 {
             return;
         }
         let Some(bufs) = crate::mesh_emu::buffers() else {
             return;
         };
         let mut barriers = smallvec::SmallVec::<[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES); 16]>::new();
-        let mut used = out_mask | ind_mask | map_mask | compact_mask;
+        let mut a_used = arena_mask | arena_ind_mask;
+        while a_used != 0 {
+            let i = a_used.trailing_zeros() as usize;
+            let bit = 1u8 << i;
+            a_used &= !bit;
+            if i < bufs.arena_count() {
+                let arena = bufs.arena(i);
+                if (arena_mask & bit) != 0 {
+                    barriers.push((
+                        &arena.output,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ));
+                }
+                if (arena_ind_mask & bit) != 0 {
+                    barriers.push((
+                        &arena.indirect,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ));
+                }
+            }
+        }
+        let hwm_copy_slot = if hwm_uav {
+            bufs.claim_hwm_copy()
+        } else {
+            None
+        };
+        if hwm_uav {
+            barriers.push((
+                &bufs.hwm_gpu,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                if hwm_copy_slot.is_some() {
+                    D3D12_RESOURCE_STATE_COPY_SOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_COMMON
+                },
+            ));
+        }
+        let mut used = ind_mask | map_mask | compact_mask;
         while used != 0 {
             let i = used.trailing_zeros() as usize;
             let bit = 1u64 << i;
             used &= !bit;
             if i >= bufs.slot_count() { break; }
             let slot = bufs.slot(i);
-            if (out_mask & bit) != 0 {
-                barriers.push((
-                    &slot.output,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                ));
-            }
             if (ind_mask & bit) != 0 {
                 barriers.push((
                     &slot.indirect,
@@ -15541,6 +15703,19 @@ impl HostList {
             }
         }
         crate::mesh_emu::transitions(&self.list, &barriers);
+        if let Some(slot) = hwm_copy_slot {
+            // SAFETY: open graphics list, `hwm_gpu` is `COPY_SOURCE`, `hwm_readback[slot]` is `COPY_DEST`.
+            unsafe {
+                self.list.CopyResource(&bufs.hwm_readback[slot as usize], &bufs.hwm_gpu);
+            }
+            crate::mesh_emu::transition(
+                &self.list,
+                &bufs.hwm_gpu,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+            self.mesh_emu_hwm_copy.store(slot, Ordering::Relaxed);
+        }
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -15648,6 +15823,7 @@ impl HostList {
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         self.mesh_emu_used.store(false, Ordering::Relaxed);
+        self.mesh_emu_hwm_copy.store(u8::MAX, Ordering::Relaxed);
         self.ambient_used.store(false, Ordering::Relaxed);
         self.mesh_emu_holding.store(false, Ordering::Relaxed);
         self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
@@ -18339,6 +18515,7 @@ struct ListReport {
     index: usize,
     order: usize,
     pipelines: Option<Vec<std::sync::Arc<str>>>,
+    progress: Option<crate::crumbs::Progress>,
     #[cfg(feature = "diagnostics")]
     notes: Option<(usize, Vec<String>)>,
 }
@@ -18364,6 +18541,7 @@ fn flight_snapshot(flights: &[&Flight], noted: usize) -> Vec<FlightReport> {
             lists.push(ListReport {
                 index, order,
                 pipelines: list.record.try_pipelines(),
+                progress: list.zones.crumbs.progress(),
                 #[cfg(feature = "diagnostics")]
                 notes: try_snapshot(&list.notes, |notes| {
                     let take = if i < noted { 400 } else { 0 };
@@ -18392,8 +18570,9 @@ fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
             let count = list.notes.as_ref().map_or_else(|| "notes unavailable, ".into(), |(n, _)| format!("{n} commands noted, "));
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
+            let progress = list.progress.as_ref().map_or_else(String::new, |p| format!("{p}, "));
             say!(
-                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines}",
+                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {progress}{count}pipelines {pipelines}",
                 f.number, crate::queues::name(f.queue), f.fence, list.order + 1, f.total
             );
             #[cfg(feature = "diagnostics")]
@@ -18622,7 +18801,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
+        let made = crate::rescue::once_more("a read-back buffer", || unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -18631,7 +18810,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        });
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
@@ -18688,7 +18867,9 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        let made = crate::rescue::once_more("an upload buffer", || unsafe {
+            // What a refused first try made goes before the slot is written again.
+            buffer = None;
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -18702,7 +18883,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -19421,6 +19602,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::commit::report();
             crate::mesh_emu::report(frames);
             crate::descriptor::demand::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -20451,7 +20633,10 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let mut stage = "CreateCommittedResource(shared)";
-        let made = unsafe {
+        let made = crate::rescue::once_more("a shared buffer", || unsafe {
+            // What a refused first try made goes before the slot is written again.
+            buffer = None;
+            stage = "CreateCommittedResource(shared)";
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -20466,7 +20651,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -20583,7 +20768,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
+        let made = crate::rescue::once_more("a buffer in the card's memory", || unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -20592,7 +20777,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        });
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);

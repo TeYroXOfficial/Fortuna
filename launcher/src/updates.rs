@@ -113,7 +113,8 @@ fn part_file(exe: &Path) -> PathBuf {
     exe.with_extension("pobierane")
 }
 
-fn load(server: &Server, r: &Release, to: &Path, at: &dyn Fn(u64)) -> Result<(), String> {
+/// `kept`: it is asked for by its number, not as the newest.
+fn load(server: &Server, r: &Release, kept: bool, to: &Path, at: &dyn Fn(u64)) -> Result<(), String> {
     let e = |e: std::io::Error| e.to_string();
     let mut f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).append(true).open(to).map_err(e)?;
     let mut have = f.metadata().map_err(e)?.len();
@@ -122,7 +123,8 @@ fn load(server: &Server, r: &Release, to: &Path, at: &dyn Fn(u64)) -> Result<(),
         have = 0;
     }
     let mut t = connect(server)?;
-    t.write_all(b"FOF1").and_then(|()| t.write_all(&have.to_le_bytes())).and_then(|()| t.flush()).map_err(e)?;
+    let ask = if kept { [&b"FOG1"[..], &r.made.to_le_bytes()].concat() } else { b"FOF1".to_vec() };
+    t.write_all(&ask).and_then(|()| t.write_all(&have.to_le_bytes())).and_then(|()| t.flush()).map_err(e)?;
     let mut n = [0; 8];
     t.read_exact(&mut n).map_err(e)?;
     if u64::from_le_bytes(n) != r.size {
@@ -168,23 +170,126 @@ fn swap(exe: &Path, new: &Path) -> Result<(), String> {
     })
 }
 
-fn bring(server: &Server, r: &Release, exe: &Path, at: &dyn Fn(u64)) -> Result<(), String> {
-    let part = part_file(exe);
+/// All of `r` in `part`, with the sum it must have.
+fn whole(server: &Server, r: &Release, kept: bool, part: &Path, at: &dyn Fn(u64)) -> Result<(), String> {
     // A connection that breaks goes on from where it was.
     let mut end = Ok(());
     for _ in 0..4 {
-        end = load(server, r, &part, at);
+        end = load(server, r, kept, part, at);
         if end.is_ok() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     end?;
-    if sum(&part).map_err(|e| e.to_string())? != r.sha256 {
-        let _ = std::fs::remove_file(&part);
+    if sum(part).map_err(|e| e.to_string())? != r.sha256 {
+        let _ = std::fs::remove_file(part);
         return Err(crate::lang::tr("Pobrany plik jest uszkodzony. Spróbuj jeszcze raz.", "The file came damaged. Try again.").into());
     }
+    Ok(())
+}
+
+fn bring(server: &Server, r: &Release, exe: &Path, at: &dyn Fn(u64)) -> Result<(), String> {
+    let part = part_file(exe);
+    whole(server, r, false, &part, at)?;
     swap(exe, &part)
+}
+
+/// The releases the server keeps, the newest first.
+fn ask_all(server: &Server) -> Result<Vec<Release>, String> {
+    let e = |e: std::io::Error| e.to_string();
+    let mut t = connect(server)?;
+    t.write_all(b"FOL1").and_then(|()| t.flush()).map_err(e)?;
+    let number = |t: &mut dyn Read| {
+        let mut n = [0; 4];
+        t.read_exact(&mut n).map(|()| u32::from_le_bytes(n) as usize).map_err(e)
+    };
+    let many = number(&mut t)?;
+    if many > 200 {
+        return Err("too long".into());
+    }
+    let key = unhex(KEY).ok_or("no key")?;
+    let mut all: Vec<Release> = Vec::new();
+    for _ in 0..many {
+        let n = number(&mut t)?;
+        if n > TOLD_MOST {
+            return Err("too long".into());
+        }
+        let mut text = vec![0; n];
+        t.read_exact(&mut text).map_err(e)?;
+        // One not signed by the maker is passed over; of two builds with one
+        // name the later counts.
+        if let Some(r) = read(&text, &key).filter(|r| !all.iter().any(|o| o.version == r.version)) {
+            all.push(r);
+        }
+    }
+    Ok(all)
+}
+
+/// The releases on the server, for the page of versions.
+#[derive(Clone, Default)]
+pub struct Shelf {
+    pub asked: bool,
+    pub asking: bool,
+    pub list: Vec<Release>,
+    pub failed: Option<String>,
+    /// The one being brought, and how much of it is here.
+    pub loading: Option<Release>,
+    pub done: u64,
+    /// How the last one ended, until the window has said it.
+    pub over: Option<Result<String, String>>,
+}
+
+pub type OnShelf = Arc<Mutex<Shelf>>;
+
+pub fn shelf(s: &OnShelf) -> MutexGuard<'_, Shelf> {
+    s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn look_all(server: Server, s: OnShelf, told: impl Fn() + Send + 'static) {
+    (shelf(&s).asked, shelf(&s).asking, shelf(&s).failed) = (true, true, None);
+    std::thread::spawn(move || {
+        let end = ask_all(&server);
+        let mut j = shelf(&s);
+        j.asking = false;
+        match end {
+            Ok(l) => j.list = l,
+            Err(e) => j.failed = Some(e),
+        }
+        drop(j);
+        told();
+    });
+}
+
+/// Brings the layer of an older release into the versions kept in `root`.
+/// The launcher itself stays as it is.
+fn keep(server: &Server, r: &Release, root: &Path, at: &dyn Fn(u64)) -> Result<(), String> {
+    let part = root.join(format!("fortuna-{}.pobierane", r.made));
+    whole(server, r, true, &part, at)?;
+    let end = crate::versions::add(root, &Pack::of(&part));
+    let _ = std::fs::remove_file(&part);
+    end
+}
+
+pub fn take_older(server: Server, r: Release, root: PathBuf, s: OnShelf, told: impl Fn() + Send + 'static) {
+    {
+        let mut j = shelf(&s);
+        if j.loading.is_some() {
+            return;
+        }
+        (j.loading, j.done, j.over) = (Some(r.clone()), 0, None);
+    }
+    std::thread::spawn(move || {
+        let at = |n| {
+            shelf(&s).done = n;
+            told();
+        };
+        let end = keep(&server, &r, &root, &at);
+        let mut j = shelf(&s);
+        (j.loading, j.over) = (None, Some(end.map(|()| r.version)));
+        drop(j);
+        told();
+    });
 }
 
 pub fn take(server: Server, w: Work, told: impl Fn() + Send + 'static) {
@@ -323,6 +428,26 @@ mod tests {
         println!("release {r:?} in {:?}", t.elapsed());
     }
 
+    /// Against a running server with two releases or more; the oldest is
+    /// brought beside the newest: FORTUNA_TEST_SERVER=its code.
+    #[test]
+    #[ignore]
+    fn an_older_release_comes_from_a_real_server() {
+        let d = dir("older");
+        std::fs::write(d.join("serwer.txt"), std::env::var("FORTUNA_TEST_SERVER").unwrap()).unwrap();
+        let s = crate::reports::server(&d).unwrap();
+        let all = ask_all(&s).unwrap();
+        println!("{:?}", all.iter().map(|r| &r.version).collect::<Vec<_>>());
+        assert!(all.len() > 1 && all[0].made > all[1].made && ask(&s).unwrap().as_ref() == all.first());
+        let r = all.last().unwrap();
+        keep(&s, r, &d, &|_| ()).unwrap();
+        let here = crate::versions::look(&d, &Pack::default());
+        assert!(here.len() == 1 && here[0].name == r.version);
+        assert!(!d.join(format!("fortuna-{}.pobierane", r.made)).exists());
+        assert!(keep(&s, &Release { made: 1, ..r.clone() }, &d, &|_| ()).is_err(), "not on the server");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     /// Against a running server with a release in its folder:
     /// FORTUNA_TEST_SERVER=its code.
     #[test]
@@ -338,7 +463,7 @@ mod tests {
         std::fs::write(part_file(&exe), vec![0u8; 1000]).unwrap();
         assert!(bring(&s, &r, &exe, &|_| ()).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
-        load(&s, &r, &part_file(&exe), &|_| ()).unwrap();
+        load(&s, &r, false, &part_file(&exe), &|_| ()).unwrap();
         let whole = std::fs::read(part_file(&exe)).unwrap();
         std::fs::write(part_file(&exe), &whole[..whole.len() / 2]).unwrap();
         bring(&s, &r, &exe, &|_| ()).unwrap();

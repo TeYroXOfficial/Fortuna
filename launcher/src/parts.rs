@@ -97,6 +97,13 @@ impl Pack {
         self.files.iter().filter(|f| f.path == name || f.path.strip_prefix(name).is_some_and(|r| r.starts_with('/'))).cloned().collect()
     }
 
+    /// Writes what is carried under `names` into `dir`, in that order.
+    pub fn write_out(&self, names: &[&str], dir: &Path) -> Result<(), String> {
+        let end = names.iter().flat_map(|n| self.under(n)).try_for_each(|c| put(dir, &c.path, &self.unpack(&c)?, &c.sha256));
+        let _ = std::fs::remove_dir_all(dir.join(TEMP));
+        end
+    }
+
     fn unpack(&self, c: &Carried) -> Result<Vec<u8>, String> {
         let mut f = File::open(&self.exe).map_err(|e| e.to_string())?;
         f.seek(SeekFrom::Start(c.at)).map_err(|e| e.to_string())?;
@@ -182,8 +189,7 @@ pub fn look(root: &Path, m: &Machine, pack: &Pack) -> Vec<Part> {
     let shaders = root.join("shader-replace").read_dir().is_ok_and(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "dxil")))
         && pack.under("shader-replace").iter().all(|f| there(&root.join(&f.path)));
     let runtime = if RUNTIME_FILES.iter().all(|f| there(&system(f))) { State::Here } else { State::Missing(RUNTIME_BYTES) };
-    let nvidia = if m.nvidia() { Need::Good } else { Need::Not };
-    let other = if m.nvidia() || m.amd() { Need::Not } else { Need::Good };
+    let good = |yes| if yes { Need::Good } else { Need::Not };
     let part = |id, name, why, need, state| Part { id, name, why, need, state };
     vec![
         part(
@@ -228,15 +234,15 @@ pub fn look(root: &Path, m: &Machine, pack: &Pack) -> Vec<Part> {
             Need::Good,
             remote("fsr"),
         ),
-        part("dlss", "NVIDIA DLSS", tr("Skalowanie dla kart RTX.", "Upscaling for RTX cards."), nvidia, remote("dlss")),
+        part("dlss", "NVIDIA DLSS", tr("Skalowanie dla kart RTX.", "Upscaling for RTX cards."), good(m.rtx()), remote("dlss")),
         part(
             "streamline",
             tr("NVIDIA: generowanie klatek", "NVIDIA frame generation"),
             tr("DLSS Frame Generation i Reflex.", "DLSS Frame Generation and Reflex."),
-            nvidia,
+            good(m.nvidia()),
             remote("streamline"),
         ),
-        part("xess", "Intel XeSS", tr("Skalowanie dla kart Intela.", "Upscaling for Intel cards."), other, remote("xess")),
+        part("xess", "Intel XeSS", tr("Skalowanie i generowanie klatek na każdej karcie.", "Upscaling and frame generation on any card."), Need::Good, remote("xess")),
     ]
 }
 
@@ -288,6 +294,18 @@ pub fn bring(root: PathBuf, list: Vec<Part>, pack: Pack, told: impl Fn() + Send 
 }
 
 fn one(root: &Path, id: &str, pack: &Pack, w: &Work, told: &dyn Fn()) -> Result<(), String> {
+    // Another version is not written over: it is kept, to go back to.
+    if matches!(id, "layer" | "shaders") && pack.full() && there(&root.join(LAYER)) && pack.version != crate::game::version(root) {
+        let before = crate::versions::set_aside(root)?;
+        return write(root, "layer", pack, w, told).map_err(|e| match crate::versions::put_back(root, &before) {
+            Ok(()) => e,
+            Err(b) => format!("{e} ({b})"),
+        });
+    }
+    write(root, id, pack, w, told)
+}
+
+fn write(root: &Path, id: &str, pack: &Pack, w: &Work, told: &dyn Fn()) -> Result<(), String> {
     let own = match id {
         // With its shaders, as they belong together; the version last, as it
         // says that all the rest is here.
@@ -421,7 +439,7 @@ fn runtime(root: &Path, w: &Work, told: &dyn Fn()) -> Result<(), String> {
 }
 
 /// Without a window: `--make-full <file>`, or `--fill <id,id>` for parts by
-/// name. `None` when neither was asked for.
+/// name, or `--use-version <name>` for one kept here. `None` when neither was asked for.
 pub fn quiet(args: &[String], root: &Path) -> Option<Result<(), String>> {
     let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1));
     let me = std::env::current_exe().ok()?;
@@ -439,6 +457,17 @@ pub fn quiet(args: &[String], root: &Path) -> Option<Result<(), String>> {
             let _ = std::fs::write(Path::new(dir).join("blad.txt"), e);
         }
         return Some(end);
+    }
+    if let Some(name) = after("--use-version") {
+        let kept = crate::versions::look(root, &Pack::default()).into_iter().find_map(|v| match v.place {
+            crate::versions::Place::Folder(d) if v.name == *name => Some(d),
+            _ => None,
+        });
+        return Some(match kept {
+            _ if crate::game::layer_running() => Err(tr("Najpierw zamknij grę", "Close the game first").into()),
+            Some(d) => crate::versions::switch(root, &d),
+            None => Err(format!("{name}?")),
+        });
     }
     let ids = after("--fill")?;
     let pack = Pack::of(&me);
@@ -558,6 +587,12 @@ mod tests {
         one(&b, "layer", &pack, &w, &|| ()).unwrap();
         assert_eq!(state(&pack, "layer"), State::Here);
         assert_eq!(std::fs::read(b.join("shader-replace/x.dxil")).unwrap(), b"x");
+        assert_eq!(std::fs::read(b.join("wersje/v8/shader-replace/x.dxil")).unwrap(), b"v8", "the one before is kept");
+        // Stopped half way, the one before is back in its place.
+        std::fs::write(b.join("VERSION.txt"), "v8").unwrap();
+        w.lock().unwrap().stop = true;
+        assert!(one(&b, "layer", &pack, &w, &|| ()).is_err());
+        assert!(crate::game::version(&b) == "v8" && b.join(LAYER).is_file() && b.join("shader-replace/x.dxil").is_file());
         for d in [a, b] {
             std::fs::remove_dir_all(d).unwrap();
         }
@@ -590,6 +625,20 @@ mod tests {
         assert!(inflate(&got[..], want.len() as u64).unwrap() == want && state(&w).done == n);
         assert!(fetch(&d, &format!("{url}.none"), None, 1, &w, &|| ()).is_err());
         assert!(fetch(&d, "http://127.0.0.1:9/a", None, 1, &w, &|| ()).is_err(), "only https");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_card_gets_the_libraries_it_can_use() {
+        let d = dir("need");
+        let good = |card: &str| {
+            let m = Machine { card: card.into(), ..Default::default() };
+            look(&d, &m, &Pack::default()).into_iter().filter(|p| p.need == Need::Good).map(|p| p.id).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(good("NVIDIA GeForce RTX 3060"), "fsr dlss streamline xess");
+        assert_eq!(good("NVIDIA GeForce GTX 1060 6GB"), "fsr streamline xess");
+        assert_eq!(good("AMD Radeon RX 5700 XT"), "fsr xess");
+        assert_eq!(good("Intel(R) Arc(TM) A770 Graphics"), "fsr xess");
         std::fs::remove_dir_all(d).unwrap();
     }
 

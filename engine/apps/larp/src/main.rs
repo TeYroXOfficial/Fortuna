@@ -7,21 +7,28 @@ mod agility;
 mod autosave;
 mod census;
 mod copyback;
+mod entry_type;
 mod first_person_fov;
+mod gamefixes;
+mod gone_objects;
 mod hair;
 mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+mod phase_room;
 mod pieces;
 mod rain;
+mod record_room;
 #[cfg(windows)]
 mod simcpus;
 mod run;
+mod scene_queue;
 mod shader;
 mod subrender;
 mod shader_manifest;
+mod titlefixes;
 mod translate;
 mod weather;
 
@@ -37,7 +44,38 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// driver keep the system's heaps and `VirtualAlloc`.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: Patient = Patient(mimalloc::MiMalloc);
+
+/// mimalloc, asked again while Windows is short of memory
+/// (`larp_gpu::commit`): a null ends the process.
+#[cfg(not(feature = "diagnostics"))]
+struct Patient(mimalloc::MiMalloc);
+
+// SAFETY: every call goes to mimalloc with what it came with.
+#[cfg(not(feature = "diagnostics"))]
+unsafe impl std::alloc::GlobalAlloc for Patient {
+    #[inline]
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: the caller's word, here and below.
+        let p = unsafe { self.0.alloc(l) };
+        if p.is_null() { larp_gpu::commit::heap_again(l.size(), || unsafe { self.0.alloc(l) }) } else { p }
+    }
+    #[inline]
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { self.0.alloc_zeroed(l) };
+        if p.is_null() { larp_gpu::commit::heap_again(l.size(), || unsafe { self.0.alloc_zeroed(l) }) } else { p }
+    }
+    #[inline]
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        unsafe { self.0.dealloc(p, l) }
+    }
+    #[inline]
+    unsafe fn realloc(&self, old: *mut u8, l: std::alloc::Layout, size: usize) -> *mut u8 {
+        // (A refused one leaves the old block as it was.)
+        let p = unsafe { self.0.realloc(old, l, size) };
+        if p.is_null() { larp_gpu::commit::heap_again(size, || unsafe { self.0.realloc(old, l, size) }) } else { p }
+    }
+}
 
 #[cfg(feature = "diagnostics")]
 #[global_allocator]

@@ -33,6 +33,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wide_fast_cap_preserves_all_groups_and_does_not_extend_coverage() {
+        assert_eq!(super::super::wide_fast_cap(true, 1024, 1, 1024), Some(1024));
+        assert_eq!(super::super::wide_fast_cap(true, 1024, 1, 4096), Some(1024));
+        assert_eq!(super::super::wide_fast_cap(true, 1024, 1, 1023), None);
+        assert_eq!(super::super::wide_fast_cap(false, 1024, 1, 4096), None);
+        assert_eq!(super::super::wide_fast_cap(true, 1024, 2, 4096), None);
+        assert_eq!(super::super::wide_fast_cap(true, 0, 1, 4096), None);
+    }
+
+    #[test]
+    fn wide_fast_allocation_preserves_coverage_at_capacity_boundaries() {
+        use super::super::{wide_fast_cap, wide_fast_index_pool_size, wide_fast_storage_cap};
+
+        let output = 32 << 20;
+        assert_eq!(wide_fast_index_pool_size(true, output, 2 << 20), 8 << 20);
+        assert_eq!(wide_fast_index_pool_size(false, output, 2 << 20), 2 << 20);
+        assert_eq!(wide_fast_index_pool_size(true, 16 << 20, 2 << 20), 2 << 20);
+
+        let cap = wide_fast_storage_cap(output, 8 << 20, 512, 128);
+        assert_eq!(cap, 5461);
+        assert_eq!(wide_fast_cap(true, 5460, 1, cap), Some(5460));
+        assert_eq!(wide_fast_cap(true, 5462, 1, cap), None);
+        assert_eq!(wide_fast_cap(true, 5460, 2, cap), None);
+
+        assert_eq!(wide_fast_storage_cap(output, 8 << 20, 8192, 8), 4096);
+        assert_eq!(wide_fast_storage_cap(output, 8 << 20, 0, 8), 0);
+        assert_eq!(wide_fast_storage_cap(output, 8 << 20, 32, 0), 0);
+        assert_eq!(wide_fast_storage_cap(output, 8 << 20, 1, 1), 65_535);
+        assert_eq!(wide_fast_storage_cap(output, 5460 * 128 * 12 - 1, 512, 128), 5459);
+    }
+
+    #[test]
     fn prep_root_replay_across_pipeline_switches() {
         let mut cache = PrepBindings::<4>::new();
         let mut actual = None;

@@ -297,7 +297,8 @@ impl Growth {
     }
 
     fn failed(self, error: Option<HRESULT>, now: u64) -> Self {
-        if self != Self::Unsupported && error == Some(HRESULT(crate::object::E_OUTOFMEMORY)) {
+        // A full page file is out of memory too: it may ease, so growth only pauses.
+        if self != Self::Unsupported && error.is_some_and(crate::rescue::out_of_memory) {
             Self::RetryAfter(now.saturating_add(1_000))
         } else {
             Self::Unsupported
@@ -421,6 +422,7 @@ pub(crate) fn second() {
     LOW_RAM.store(ram, Ordering::Relaxed);
     if ram {
         crate::pager::reclaim_kept();
+        crate::mips::trim_read_pool();
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
@@ -626,7 +628,9 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let mut create = || unsafe { device.CreateHeap(&desc, &mut heap) };
+    // (No pool's lock is held: the rescue takes them. A heap made ahead of need is not worth one.)
+    let made = if len == 0 { create() } else { crate::rescue::once_more("a heap of placed buffers", create) };
     let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
         if len == 0 {
@@ -883,6 +887,26 @@ mod tests {
             Some(3)
         });
         assert_eq!(result, Some(3));
+    }
+
+    /// Out of memory (`crate::rescue`): every empty heap goes, the spares too, and a heap with any
+    /// piece taken stays where it is (a buffer or a mapped tile lies in it).
+    #[test]
+    fn out_of_memory_lets_go_of_every_empty_heap_and_no_other() {
+        let heap = |heap: u8, free: u64| {
+            Some(Heap { heap, size: 64, free: BTreeMap::from([(0, free)]), free_bytes: free, empty_since: None })
+        };
+        let mut heaps = [heap(1, 48), heap(2, 64), None, heap(4, 64)];
+        assert_eq!(empty_heaps(&mut heaps).iter().map(|h| h.heap).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(heaps.iter().map(|h| h.as_ref().map(|h| h.heap)).collect::<Vec<_>>(), [Some(1), None, None, None]);
+        assert!(empty_heaps(&mut heaps).is_empty());
+    }
+
+    #[test]
+    fn a_full_page_file_pauses_growth_as_out_of_memory_does() {
+        let commit_limit = Some(HRESULT(0x8007_05AF_u32 as i32));
+        assert_eq!(Growth::Ready.failed(commit_limit, 100), Growth::RetryAfter(1100));
+        assert_eq!(Growth::Ready.failed(Some(HRESULT(0x8007_0057_u32 as i32)), 100), Growth::Unsupported);
     }
 
     #[test]
@@ -1148,6 +1172,29 @@ mod tests {
     }
 }
 
+/// Releases every empty heap of every kind, the spares kept for the next buffers too: out of
+/// memory (`crate::rescue`), those buffers can wait for a heap made anew. The bytes released.
+pub(crate) fn let_go_of_empty() -> u64 {
+    const BY_NUMBER: [Kind; KINDS] =
+        [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed, Kind::CardGeometryTiles];
+    let mut bytes = 0;
+    for kind in BY_NUMBER {
+        let gone: Vec<Heap> = empty_heaps(&mut pool(kind).heaps);
+        // Dropped outside the lock, as in `put_back`.
+        for heap in gone {
+            bytes += heap.size;
+            release(kind, Some(heap));
+        }
+    }
+    bytes
+}
+
+/// Every empty heap, taken out of the table (its number free for the next heap made): no piece of
+/// it is taken, so nothing lies in it.
+fn empty_heaps<H>(heaps: &mut [Option<Heap<H>>]) -> Vec<Heap<H>> {
+    heaps.iter_mut().filter(|h| h.as_ref().is_some_and(Heap::empty)).filter_map(Option::take).collect()
+}
+
 /// The piece a placed buffer lies in, given back when the host destroys the
 /// buffer: private data of the buffer, a minimal COM object (its first
 /// field the table of `IUnknown`'s three methods). Its bytes are counted in
@@ -1291,17 +1338,20 @@ pub(crate) fn buffer(
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
+    // Counted while taken; counted first, as the piece's last release takes it off again.
+    crate::hostmem::piece(pool, kind.place(), len);
     // SAFETY: a plain call on a live buffer; the host takes a reference of
     // its own, and releases it when it destroys the buffer.
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
+    if let Err(error) = unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) } {
+        // A buffer that does not hold its piece would let another be placed over it: the buffer
+        // goes first (no one has seen it), then the piece's last reference, and the caller commits
+        // a buffer, as when placing fails. (Voidopcode / Vilocity b6da342687.)
+        drop(buffer);
+        drop(unknown);
         COUNT[2].fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(%error, size, kind = kind as usize, "a placed buffer took no private data: committed instead");
+        return None;
     }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
-    crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
 }
